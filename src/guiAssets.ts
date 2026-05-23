@@ -1,5 +1,6 @@
-export function renderGuiHtml(options: { apiToken: string }): string {
+export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }): string {
   const token = escapeHtml(options.apiToken);
+  const nonce = escapeHtml(options.cspNonce ?? "");
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -7,7 +8,7 @@ export function renderGuiHtml(options: { apiToken: string }): string {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="packetcapture-api-token" content="${token}">
   <title>PacketCapture-MCP Console</title>
-  <style>
+  <style nonce="${nonce}">
     :root {
       --bg: #f5f7fb;
       --panel: #ffffff;
@@ -267,17 +268,22 @@ export function renderGuiHtml(options: { apiToken: string }): string {
       </div>
     </section>
   </main>
-  <script>
+  <script nonce="${nonce}">
     const apiToken = document.querySelector('meta[name="packetcapture-api-token"]').content;
     const state = { captures: [], captureId: "", sessionId: "", sessions: [], exchange: null, analysis: null, tab: "request" };
 
     const $ = (id) => document.getElementById(id);
-    const esc = (value) => String(value ?? "");
+    const esc = (value) => String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
 
     async function api(path, options = {}) {
       const headers = { ...(options.headers || {}) };
       if (options.body && !headers["content-type"]) headers["content-type"] = "application/json";
-      if (options.method && options.method !== "GET") headers["x-packetcapture-gui-token"] = apiToken;
+      headers["x-packetcapture-gui-token"] = apiToken;
       const response = await fetch(path, { ...options, headers });
       const type = response.headers.get("content-type") || "";
       const body = type.includes("application/json") ? await response.json() : await response.text();
@@ -308,7 +314,7 @@ export function renderGuiHtml(options: { apiToken: string }): string {
       const status = await api("/api/reqable/report-server/status");
       const running = status.running ? '<span class="status-ok">running</span>' : '<span class="status-off">stopped</span>';
       const url = status.ingestUrls?.har || status.receiverUrl || "";
-      $("reportStatus").innerHTML = running + (url ? "<br><span class='muted'>" + url + "</span>" : "");
+      $("reportStatus").innerHTML = running + (url ? "<br><span class='muted'>" + esc(url) + "</span>" : "");
     }
 
     async function loadCaptures() {
@@ -317,7 +323,7 @@ export function renderGuiHtml(options: { apiToken: string }): string {
       $("captureCount").textContent = result.captures.length + " captures";
       $("captureList").innerHTML = result.captures.map((capture) => {
         const active = capture.id === state.captureId ? " active" : "";
-        return '<button class="item' + active + '" data-capture="' + capture.id + '"><strong>' + capture.id + '</strong><br><span class="muted">' + capture.format + " · " + capture.sessionCount + " sessions</span></button>";
+        return '<button class="item' + active + '" data-capture="' + esc(capture.id) + '"><strong>' + esc(capture.id) + '</strong><br><span class="muted">' + esc(capture.format) + " · " + esc(capture.sessionCount) + " sessions</span></button>";
       }).join("") || '<div class="muted">No captures yet. Import a file or start Reqable Report Server.</div>';
       document.querySelectorAll("[data-capture]").forEach((button) => {
         button.onclick = () => selectCapture(button.dataset.capture);
@@ -346,7 +352,7 @@ export function renderGuiHtml(options: { apiToken: string }): string {
       $("sessionRows").innerHTML = result.sessions.map((session) => {
         const active = session.id === state.sessionId ? " active" : "";
         const statusClass = session.status >= 400 ? "status-bad" : "";
-        return '<tr class="clickable' + active + '" data-session="' + session.id + '"><td>' + session.index + '</td><td class="method">' + session.method + '</td><td class="' + statusClass + '">' + esc(session.status ?? "") + '</td><td>' + esc(session.url) + '</td><td>' + esc(session.durationMs ?? "") + '</td></tr>';
+        return '<tr class="clickable' + active + '" data-session="' + esc(session.id) + '"><td>' + esc(session.index) + '</td><td class="method">' + esc(session.method) + '</td><td class="' + statusClass + '">' + esc(session.status ?? "") + '</td><td>' + esc(session.url) + '</td><td>' + esc(session.durationMs ?? "") + '</td></tr>';
       }).join("");
       document.querySelectorAll("[data-session]").forEach((row) => {
         row.onclick = () => selectSession(row.dataset.session);

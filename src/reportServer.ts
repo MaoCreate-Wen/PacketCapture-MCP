@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { brotliDecompress, gunzip, inflate } from "node:zlib";
 import { parseCaptureContent } from "./parsers.js";
 import { parseReqableBridgeNdjson } from "./reqableBridge.js";
+import { assertLocalBindHost, normalizePositiveInteger } from "./safety.js";
 import { getCapture, saveCapture } from "./store.js";
 import type { CaptureDataset, HttpSession } from "./types.js";
 
@@ -25,6 +26,7 @@ interface ActiveReportServer {
   receiverUrl: string;
   captureId: string;
   maxBytes: number;
+  maxDecodedBytes: number;
   startedAt: string;
   receivedReports: number;
   acceptedReports: number;
@@ -46,6 +48,7 @@ export interface StartReportServerOptions {
   token?: string;
   captureId?: string;
   maxBytes?: number;
+  maxDecodedBytes?: number;
   recentLimit?: number;
 }
 
@@ -57,6 +60,7 @@ export interface ReportServerStatus {
   receiverUrl?: string;
   captureId?: string;
   maxBytes?: number;
+  maxDecodedBytes?: number;
   startedAt?: string;
   receivedReports?: number;
   acceptedReports?: number;
@@ -159,7 +163,9 @@ export async function startReportServer(options: StartReportServerOptions = {}):
   const path = normalizePath(options.path ?? process.env.REQABLE_MCP_REPORT_PATH ?? `/reqable/report/${token}`);
   const captureId = options.captureId?.trim() || process.env.REQABLE_MCP_REPORT_CAPTURE_ID || DEFAULT_CAPTURE_ID;
   const maxBytes = Number(options.maxBytes ?? process.env.REQABLE_MCP_REPORT_MAX_BYTES ?? DEFAULT_MAX_BYTES);
+  const maxDecodedBytes = normalizePositiveInteger(options.maxDecodedBytes ?? process.env.REQABLE_MCP_REPORT_MAX_DECODED_BYTES, maxBytes * 4);
   const recentLimit = clampInteger(Number(options.recentLimit ?? process.env.REQABLE_MCP_REPORT_RECENT_LIMIT ?? DEFAULT_RECENT_LIMIT), 10, 5000);
+  assertLocalBindHost(host, "REQABLE_MCP_REPORT_ALLOW_REMOTE", "Reqable Report Server");
 
   const server = createServer((request, response) => {
     void handleRequest(request, response);
@@ -175,6 +181,7 @@ export async function startReportServer(options: StartReportServerOptions = {}):
     receiverUrl: "",
     captureId,
     maxBytes,
+    maxDecodedBytes,
     startedAt,
     receivedReports: 0,
     acceptedReports: 0,
@@ -234,6 +241,7 @@ export function getReportServerStatus(): ReportServerStatus {
     receiverUrl: active?.receiverUrl,
     captureId: active?.captureId,
     maxBytes: active?.maxBytes,
+    maxDecodedBytes: active?.maxDecodedBytes,
     startedAt: active?.startedAt,
     receivedReports: active?.receivedReports,
     acceptedReports: active?.acceptedReports,
@@ -309,7 +317,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
   try {
     const body = await readLimitedBody(request, state.maxBytes);
     const encoding = headerText(request.headers["content-encoding"]) || "identity";
-    const decoded = await decodeBody(body, encoding);
+    const decoded = await decodeBody(body, encoding, state.maxDecodedBytes);
     const content = decoded.toString("utf8").trim();
 
     if (!content) {
@@ -422,18 +430,25 @@ async function readLimitedBody(request: IncomingMessage, maxBytes: number): Prom
   return Buffer.concat(chunks);
 }
 
-async function decodeBody(body: Buffer, encodingHeader: string): Promise<Buffer> {
+async function decodeBody(body: Buffer, encodingHeader: string, maxDecodedBytes: number): Promise<Buffer> {
   const encoding = encodingHeader.split(",").map((item) => item.trim().toLowerCase()).filter(Boolean).at(-1) ?? "identity";
-  if (encoding === "identity" || encoding === "") return body;
-  if (encoding === "gzip" || encoding === "x-gzip") return gzipAsync(body);
-  if (encoding === "deflate" || encoding === "x-deflate") return inflateAsync(body);
-  if (encoding === "br") return brotliAsync(body);
+  if (encoding === "identity" || encoding === "") return checkDecodedBody(body, maxDecodedBytes);
+  if (encoding === "gzip" || encoding === "x-gzip") return checkDecodedBody(await gzipAsync(body), maxDecodedBytes);
+  if (encoding === "deflate" || encoding === "x-deflate") return checkDecodedBody(await inflateAsync(body), maxDecodedBytes);
+  if (encoding === "br") return checkDecodedBody(await brotliAsync(body), maxDecodedBytes);
   if (encoding === "zstd") {
     const dynamicZlib = await import("node:zlib") as unknown as { zstdDecompress?: (input: Buffer, callback: (error: Error | null, result: Buffer) => void) => void };
-    if (dynamicZlib.zstdDecompress) return promisify(dynamicZlib.zstdDecompress)(body);
+    if (dynamicZlib.zstdDecompress) return checkDecodedBody(await promisify(dynamicZlib.zstdDecompress)(body), maxDecodedBytes);
     throw httpError(415, "zstd content encoding is not supported by this Node.js runtime.");
   }
   throw httpError(415, `Unsupported content encoding: ${encodingHeader}`);
+}
+
+function checkDecodedBody(body: Buffer, maxDecodedBytes: number): Buffer {
+  if (body.length > maxDecodedBytes) {
+    throw httpError(413, `Decoded report body exceeds maxDecodedBytes (${maxDecodedBytes}).`);
+  }
+  return body;
 }
 
 function parseRealtimeContent(content: string, sourceType: ReportIngestSourceType, receivedAt: string): CaptureDataset {

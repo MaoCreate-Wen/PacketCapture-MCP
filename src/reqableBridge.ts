@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isTruthy, readUtf8FileLimited } from "./safety.js";
 import type { CaptureDataset, HeaderMap, HttpSession } from "./types.js";
 
 const DEFAULT_INBOX_DIR = resolve(process.cwd(), "reqable-inbox");
 const DEFAULT_EVENTS_FILE = "events.ndjson";
-const TEXT_LIMIT = 256_000;
 const BRIDGE_NOTES = [
   "Reqable script writes one completed HTTP session per JSON line.",
   "MCP reads only the configured local inbox; it does not control Reqable or capture traffic itself.",
@@ -44,7 +44,7 @@ export interface ReqableInboxStatus {
 
 export async function getBridgeConfig(options: { inboxDir?: string; eventsFile?: string; receiverUrl?: string } = {}): Promise<ReqableBridgeConfig> {
   const inboxDir = resolve(options.inboxDir ?? process.env.REQABLE_MCP_INBOX ?? DEFAULT_INBOX_DIR);
-  const eventsFile = options.eventsFile ?? process.env.REQABLE_MCP_EVENTS_FILE ?? DEFAULT_EVENTS_FILE;
+  const eventsFile = validateEventsFileName(options.eventsFile ?? process.env.REQABLE_MCP_EVENTS_FILE ?? DEFAULT_EVENTS_FILE);
   const absoluteEventsPath = join(inboxDir, eventsFile);
   const receiverUrl = options.receiverUrl ?? process.env.REQABLE_MCP_RECEIVER_URL;
   return {
@@ -90,6 +90,7 @@ export async function getInboxStatus(options: { inboxDir?: string; eventsFile?: 
 export async function writeReqableBridgeScript(options: { inboxDir?: string; eventsFile?: string; scriptPath?: string; overwrite?: boolean; receiverUrl?: string } = {}): Promise<Record<string, unknown>> {
   const config = await ensureBridgeInbox(options);
   const scriptPath = resolve(options.scriptPath ?? config.scriptPath);
+  validateBridgeScriptPath(scriptPath, Boolean(options.scriptPath));
   let exists = false;
   try {
     await stat(scriptPath);
@@ -145,7 +146,7 @@ import traceback
 
 EVENTS_PATH = ${JSON.stringify(eventsPath)}
 SCHEMA = "reqable-mcp-bridge.v1.ndjson"
-TEXT_LIMIT = 256 * 1024
+TEXT_LIMIT = int(os.environ.get("REQABLE_MCP_TEXT_LIMIT", "0") or "0")
 
 
 def _now_iso():
@@ -191,7 +192,7 @@ def _to_text(value):
             text = json.dumps(value, ensure_ascii=False)
         except Exception:
             text = str(value)
-    if len(text) > TEXT_LIMIT:
+    if TEXT_LIMIT > 0 and len(text) > TEXT_LIMIT:
         return text[:TEXT_LIMIT] + "\\n...[truncated %d chars]" % (len(text) - TEXT_LIMIT)
     return text
 
@@ -337,7 +338,7 @@ import urllib.request
 EVENTS_PATH = ${JSON.stringify(eventsPath)}
 RECEIVER_URL = ${JSON.stringify(receiverUrl ?? "")}
 SCHEMA = "reqable-mcp-bridge.v2.ndjson"
-TEXT_LIMIT = 256 * 1024
+TEXT_LIMIT = int(os.environ.get("REQABLE_MCP_TEXT_LIMIT", "0") or "0")
 SHARED_REQUEST_KEY = "reqable_mcp_request"
 SHARED_STARTED_EPOCH_MS_KEY = "reqable_mcp_started_epoch_ms"
 
@@ -404,7 +405,7 @@ def _text(value):
 def _limit_text(text):
     if text is None:
         return None, False
-    if len(text) <= TEXT_LIMIT:
+    if TEXT_LIMIT <= 0 or len(text) <= TEXT_LIMIT:
         return text, False
     return text[:TEXT_LIMIT] + "\\n...[truncated %d chars]" % (len(text) - TEXT_LIMIT), True
 
@@ -867,7 +868,7 @@ function reqableBridgeNextSteps(scriptPath: string, eventsPath: string): string[
 
 export async function importReqableInbox(options: { inboxDir?: string; eventsFile?: string; archive?: boolean; captureId?: string } = {}): Promise<CaptureDataset> {
   const config = await getBridgeConfig(options);
-  const content = await readFile(config.absoluteEventsPath, "utf8");
+  const content = await readUtf8FileLimited(config.absoluteEventsPath, { label: "Reqable inbox" });
   const capture = parseReqableBridgeNdjson(content, {
     source: config.absoluteEventsPath,
     datasetId: options.captureId,
@@ -925,6 +926,31 @@ export function parseReqableBridgeNdjson(content: string, options: { source: str
       parseErrors: errors,
     },
   };
+}
+
+function validateEventsFileName(eventsFile: string): string {
+  const trimmed = eventsFile.trim();
+  if (!trimmed) throw new Error("Reqable eventsFile must not be empty.");
+  if (isAbsolute(trimmed) || trimmed !== basename(trimmed) || /[\\/]/.test(trimmed)) {
+    throw new Error("Reqable eventsFile must be a file name, not a path.");
+  }
+  if (!/\.ndjson$/i.test(trimmed)) {
+    throw new Error("Reqable eventsFile must use the .ndjson extension.");
+  }
+  return trimmed;
+}
+
+function validateBridgeScriptPath(scriptPath: string, customProvided: boolean): void {
+  if (!customProvided || isTruthy(process.env.REQABLE_MCP_ALLOW_CUSTOM_SCRIPT_PATH)) return;
+  const scriptsDir = resolve(process.cwd(), "scripts");
+  if (!isInsidePath(scriptsDir, scriptPath)) {
+    throw new Error("Custom scriptPath must stay inside the project scripts directory unless REQABLE_MCP_ALLOW_CUSTOM_SCRIPT_PATH=1 is set.");
+  }
+}
+
+function isInsidePath(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 function recordToSession(record: UnknownRecord, index: number): HttpSession[] {
@@ -1329,9 +1355,7 @@ function bodyToString(value: unknown): string | undefined {
 }
 
 function limitText(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  if (value.length <= TEXT_LIMIT) return value;
-  return `${value.slice(0, TEXT_LIMIT)}\n...[truncated ${value.length - TEXT_LIMIT} chars]`;
+  return value;
 }
 
 function byteLength(value?: string): number | undefined {

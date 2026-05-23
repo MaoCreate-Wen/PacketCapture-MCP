@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { readFile } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -12,6 +11,7 @@ import { ensureBridgeInbox, getBridgeConfig, getInboxStatus, importReqableInbox,
 import { inspectReqableInstall } from "./reqable.js";
 import { getRealtimeTrafficEvents, getReportServerStatus, startReportServer, stopReportServer, waitForRealtimeTraffic } from "./reportServer.js";
 import { renderMarkdownReport } from "./report.js";
+import { isTruthy, readUtf8FileLimited } from "./safety.js";
 import { findSession, filterSessions, listSessionSummaries } from "./sessions.js";
 import { clearCapture, getCapture, listCaptures, saveCapture } from "./store.js";
 import type { HeaderMap, HttpSession } from "./types.js";
@@ -39,6 +39,7 @@ const httpUrlSchema = z.string()
 const httpExchangeOutputSchema = {
   includeBodies: z.boolean().default(false).describe("Include request and response bodies, truncated by bodyLimit. Defaults to false to avoid expanding captured payloads."),
   bodyLimit: z.number().int().min(0).max(200000).default(8000).describe("Maximum body characters to return per request or response body."),
+  fullBodies: z.boolean().default(false).describe("Return complete request and response bodies without bodyLimit truncation. Use only for trusted, size-bounded captures."),
   redactSensitive: z.boolean().default(true).describe("Redact sensitive headers, cookies, tokens, and secret-like values from returned messages."),
   includeRawText: z.boolean().default(false).describe("Include raw HTTP message text when available. Raw text obeys includeBodies, bodyLimit, and redactSensitive."),
 };
@@ -83,7 +84,7 @@ server.registerTool(
     },
   },
   async ({ path, format, captureId }) => {
-    const content = await readFile(path, "utf8");
+    const content = await readUtf8FileLimited(path, { label: "Capture file" });
     const capture = saveCapture(parseCaptureContent(content, {
       source: path,
       format: format === "auto" ? undefined : format,
@@ -198,10 +199,11 @@ server.registerTool(
       token: z.string().optional().describe("Optional token used in the default receiver path."),
       captureId: z.string().default("reqable-report-live").describe("Capture ID used for imported Report Server sessions."),
       maxBytes: z.number().int().min(1024).max(200 * 1024 * 1024).default(25 * 1024 * 1024).describe("Maximum compressed request body size accepted per report."),
+      maxDecodedBytes: z.number().int().min(1024).max(500 * 1024 * 1024).optional().describe("Maximum decoded report body size accepted after decompression. Defaults to maxBytes * 4."),
       recentLimit: z.number().int().min(10).max(5000).default(200).describe("Maximum number of realtime traffic events retained for polling."),
     },
   },
-  async ({ host, port, path, token, captureId, maxBytes, recentLimit }) => jsonResult(await startReportServer({ host, port, path, token, captureId, maxBytes, recentLimit })),
+  async ({ host, port, path, token, captureId, maxBytes, maxDecodedBytes, recentLimit }) => jsonResult(await startReportServer({ host, port, path, token, captureId, maxBytes, maxDecodedBytes, recentLimit })),
 );
 
 server.registerTool(
@@ -372,15 +374,13 @@ server.registerTool(
       sessionId: z.string().describe("Session ID, or the source-file index when available."),
       includeBodies: z.boolean().default(false).describe("Include request and response bodies, truncated by bodyLimit."),
       bodyLimit: z.number().int().min(0).max(200000).default(8000).describe("Maximum body characters to return per request or response body."),
+      fullBodies: z.boolean().default(false).describe("Return complete request and response bodies without bodyLimit truncation."),
+      redactSensitive: z.boolean().default(true).describe("Redact sensitive headers and body fields. Defaults to true."),
     },
   },
-  async ({ captureId, sessionId, includeBodies, bodyLimit }) => {
+  async ({ captureId, sessionId, includeBodies, bodyLimit, fullBodies, redactSensitive }) => {
     const session = findSession(getCapture(captureId).sessions, sessionId);
-    if (includeBodies) {
-      return jsonResult({ session: truncateBodies(session, bodyLimit) });
-    }
-    const { requestBody: _requestBody, responseBody: _responseBody, ...summary } = session;
-    return jsonResult({ session: summary });
+    return jsonResult({ session: formatSessionForOutput(session, { includeBodies, bodyLimit, fullBodies, redactSensitive }) });
   },
 );
 
@@ -395,12 +395,12 @@ server.registerTool(
       ...httpExchangeOutputSchema,
     },
   },
-  async ({ captureId, sessionId, includeBodies, bodyLimit, redactSensitive, includeRawText }) => {
+  async ({ captureId, sessionId, includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }) => {
     const capture = getCapture(captureId);
     const session = findSession(capture.sessions, sessionId);
     return jsonResult({
       capture: summarizeCapture(capture),
-      exchange: buildHttpExchange(session, { includeBodies, bodyLimit, redactSensitive, includeRawText }),
+      exchange: buildHttpExchange(session, { includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }),
     });
   },
 );
@@ -530,7 +530,7 @@ server.registerTool(
       ...httpExchangeOutputSchema,
     },
   },
-  async ({ captureId, offset, limit, keyword, host, method, status, statusClass, body, header, includeBodies, bodyLimit, redactSensitive, includeRawText }) => {
+  async ({ captureId, offset, limit, keyword, host, method, status, statusClass, body, header, includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }) => {
     const capture = getCapture(captureId);
     const baseMatches = filterSessions(capture.sessions, { host, method, statusClass, keyword });
     const matches = baseMatches.filter((session) => {
@@ -552,7 +552,7 @@ server.registerTool(
       sessions: page.sessions.map((session, index) => ({
         ...session,
         match: buildSearchMatchSummary(pageSessions[index], { keyword, body, header }),
-        ...(includeExchange ? { exchange: buildHttpExchange(pageSessions[index], { includeBodies, bodyLimit, redactSensitive, includeRawText }) } : {}),
+        ...(includeExchange ? { exchange: buildHttpExchange(pageSessions[index], { includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }) } : {}),
       })),
     });
   },
@@ -570,7 +570,7 @@ server.registerTool(
       ...httpExchangeOutputSchema,
     },
   },
-  async ({ captureId, sessionId, maxFindings, includeBodies, bodyLimit, redactSensitive, includeRawText }) => {
+  async ({ captureId, sessionId, maxFindings, includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }) => {
     const capture = getCapture(captureId);
     const session = findSession(capture.sessions, sessionId);
     const analysis = analyzeCapture({
@@ -582,7 +582,7 @@ server.registerTool(
     return jsonResult({
       capture: summarizeCapture(capture),
       session: listSessionSummaries([session], 0, 1).sessions[0],
-      exchange: buildHttpExchange(session, { includeBodies, bodyLimit, redactSensitive, includeRawText }),
+      exchange: buildHttpExchange(session, { includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }),
       analysis: { ...analysis, findings: analysis.findings.slice(0, maxFindings) },
     });
   },
@@ -676,7 +676,7 @@ function jsonResult(value: unknown) {
 
 function isGuiEnabled(): boolean {
   const value = process.env.PACKETCAPTURE_GUI ?? process.env.PACKETCAPTURE_CONSOLE;
-  return value === "1" || value?.toLowerCase() === "true";
+  return isTruthy(value);
 }
 
 function textResult(text: string) {
@@ -738,18 +738,26 @@ function buildReqableAutomationNextSteps(reqableInstallFound: boolean, inboxExis
   ];
 }
 
-function truncateBodies<T extends { requestBody?: string; responseBody?: string }>(session: T, limit: number): T {
+function formatSessionForOutput(
+  session: HttpSession,
+  options: { includeBodies: boolean; bodyLimit: number; fullBodies: boolean; redactSensitive: boolean },
+): Omit<HttpSession, "requestBody" | "responseBody"> & { requestBody?: string; responseBody?: string } {
+  const exchange = buildHttpExchange(session, {
+    includeBodies: options.includeBodies,
+    bodyLimit: options.bodyLimit,
+    fullBodies: options.fullBodies,
+    redactSensitive: options.redactSensitive,
+  });
+  const { requestBody: _requestBody, responseBody: _responseBody, ...summary } = session;
   return {
-    ...session,
-    requestBody: truncate(session.requestBody, limit),
-    responseBody: truncate(session.responseBody, limit),
+    ...summary,
+    requestHeaders: exchange.request.headers,
+    responseHeaders: exchange.response.headers,
+    ...(options.includeBodies ? {
+      requestBody: exchange.request.body,
+      responseBody: exchange.response.body,
+    } : {}),
   };
-}
-
-function truncate(value: string | undefined, limit: number): string | undefined {
-  if (value === undefined) return undefined;
-  if (value.length <= limit) return value;
-  return `${value.slice(0, limit)}\n...[truncated ${value.length - limit} chars]`;
 }
 
 function containsText(values: Array<string | undefined>, keyword: string): boolean {

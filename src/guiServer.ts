@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { analyzeCapture } from "./analyzer.js";
 import { renderGuiHtml } from "./guiAssets.js";
@@ -12,6 +11,7 @@ import {
   stopReportServer,
   type StartReportServerOptions,
 } from "./reportServer.js";
+import { assertLocalBindHost, readUtf8FileLimited } from "./safety.js";
 import { findSession, filterSessions, listSessionSummaries } from "./sessions.js";
 import { getCapture, listCaptures, saveCapture } from "./store.js";
 import type { CaptureDataset } from "./types.js";
@@ -39,6 +39,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<Gu
   const host = options.host ?? process.env.PACKETCAPTURE_GUI_HOST ?? DEFAULT_GUI_HOST;
   const port = Number(options.port ?? process.env.PACKETCAPTURE_GUI_PORT ?? DEFAULT_GUI_PORT);
   const apiToken = options.apiToken ?? process.env.PACKETCAPTURE_GUI_TOKEN ?? randomBytes(16).toString("hex");
+  assertLocalBindHost(host, "PACKETCAPTURE_GUI_ALLOW_REMOTE", "GUI server");
 
   const server = createServer((request, response) => {
     void handleRequest(request, response, { host, port: 0, apiToken });
@@ -91,7 +92,7 @@ async function handleRequest(
     }
 
     if (url.pathname.startsWith("/api/")) {
-      if (request.method !== "GET" && request.headers["x-packetcapture-gui-token"] !== context.apiToken) {
+      if (request.headers["x-packetcapture-gui-token"] !== context.apiToken) {
         return json(response, 403, { error: "Invalid or missing GUI API token." });
       }
       return await handleApi(request, response, url, context);
@@ -132,7 +133,7 @@ async function handleApi(
     const path = requiredString(body.path, "path");
     const format = optionalString(body.format);
     const captureId = optionalString(body.captureId);
-    const content = await readFile(path, "utf8");
+    const content = await readUtf8FileLimited(path, { label: "Capture file" });
     const capture = saveCapture(parseCaptureContent(content, {
       source: path,
       format: format === "auto" ? undefined : format,
@@ -211,7 +212,14 @@ function handleCaptureApi(request: IncomingMessage, response: ServerResponse, ur
   if (request.method === "GET" && segments[3] === "sessions" && segments[4]) {
     const session = findSession(capture.sessions, segments[4]);
     if (segments.length === 5) {
-      return json(response, 200, { session });
+      return json(response, 200, {
+        session: formatSessionForGui(session, {
+          includeBodies: booleanParam(url, "includeBodies", false),
+          redactSensitive: booleanParam(url, "redactSensitive", true),
+          fullBodies: booleanParam(url, "fullBodies", false),
+          bodyLimit: numberParam(url, "bodyLimit", 8000),
+        }),
+      });
     }
     if (segments[5] === "exchange") {
       return json(response, 200, {
@@ -220,6 +228,7 @@ function handleCaptureApi(request: IncomingMessage, response: ServerResponse, ur
           includeBodies: booleanParam(url, "includeBodies", false),
           includeRawText: booleanParam(url, "includeRawText", false),
           redactSensitive: booleanParam(url, "redactSensitive", true),
+          fullBodies: booleanParam(url, "fullBodies", false),
           bodyLimit: numberParam(url, "bodyLimit", 8000),
         }),
       });
@@ -227,6 +236,28 @@ function handleCaptureApi(request: IncomingMessage, response: ServerResponse, ur
   }
 
   return json(response, 404, { error: "Capture API route not found." });
+}
+
+function formatSessionForGui(
+  session: ReturnType<typeof findSession>,
+  options: { includeBodies: boolean; redactSensitive: boolean; fullBodies: boolean; bodyLimit: number },
+) {
+  const exchange = buildHttpExchange(session, {
+    includeBodies: options.includeBodies,
+    redactSensitive: options.redactSensitive,
+    fullBodies: options.fullBodies,
+    bodyLimit: options.bodyLimit,
+  });
+  const { requestBody: _requestBody, responseBody: _responseBody, ...summary } = session;
+  return {
+    ...summary,
+    requestHeaders: exchange.request.headers,
+    responseHeaders: exchange.response.headers,
+    ...(options.includeBodies ? {
+      requestBody: exchange.request.body,
+      responseBody: exchange.response.body,
+    } : {}),
+  };
 }
 
 function summarizeCapture(capture: CaptureDataset) {

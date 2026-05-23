@@ -25,6 +25,8 @@ const client = new Client({ name: "packetcapture-gui-shared-state-smoke", versio
 try {
   await client.connect(transport);
   const guiUrl = await waitForGuiUrl();
+  const html = await fetchText(guiUrl);
+  const apiToken = extractApiToken(html);
 
   await callJson("import_capture_file", {
     path: "examples/sample.har",
@@ -32,10 +34,10 @@ try {
     captureId,
   });
 
-  const captures = await fetchJson(`${guiUrl}api/captures`);
+  const captures = await fetchJson(`${guiUrl}api/captures`, apiToken);
   assert(captures.captures.some((capture) => capture.id === captureId), "GUI did not see capture imported through MCP");
 
-  const sessions = await fetchJson(`${guiUrl}api/captures/${captureId}/sessions?limit=1`);
+  const sessions = await fetchJson(`${guiUrl}api/captures/${captureId}/sessions?limit=1`, apiToken);
   assertEqual(sessions.sessions.length, 1, "GUI shared session count");
 
   console.log("gui mcp shared-state smoke ok: MCP import is visible through GUI API");
@@ -60,11 +62,26 @@ async function callJson(name, args) {
   return JSON.parse(item.text);
 }
 
-async function fetchJson(url) {
+async function fetchText(url) {
   const response = await fetch(url);
   const text = await response.text();
   if (!response.ok) throw new Error(`GET ${url} failed with ${response.status}: ${text}`);
+  return text;
+}
+
+async function fetchJson(url, apiToken) {
+  const response = await fetch(url, {
+    headers: { "x-packetcapture-gui-token": apiToken },
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`GET ${url} failed with ${response.status}: ${text}`);
   return JSON.parse(text);
+}
+
+function extractApiToken(html) {
+  const match = html.match(/name="packetcapture-api-token" content="([^"]+)"/);
+  assert(match, "API token meta tag missing");
+  return match[1];
 }
 
 function assertEqual(actual, expected, label) {

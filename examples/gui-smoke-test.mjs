@@ -25,8 +25,10 @@ try {
   const html = await fetchText(baseUrl);
   assert(html.includes("PacketCapture-MCP Console"), "GUI HTML title missing");
   const apiToken = extractApiToken(html);
+  const unauthenticatedApi = await fetch(`${baseUrl}api/server/info`);
+  assertEqual(unauthenticatedApi.status, 403, "GUI API rejects unauthenticated reads");
 
-  const info = await fetchJson(`${baseUrl}api/server/info`);
+  const info = await fetchJson(`${baseUrl}api/server/info`, apiToken);
   assertEqual(info.name, "packetcapture-mcp", "server info name");
 
   const imported = await postJson(`${baseUrl}api/import/file`, apiToken, {
@@ -36,18 +38,18 @@ try {
   });
   assertEqual(imported.capture.id, "gui-smoke-har", "imported capture id");
 
-  const captures = await fetchJson(`${baseUrl}api/captures`);
+  const captures = await fetchJson(`${baseUrl}api/captures`, apiToken);
   assert(captures.captures.some((capture) => capture.id === "gui-smoke-har"), "capture list missing imported capture");
 
-  const sessions = await fetchJson(`${baseUrl}api/captures/gui-smoke-har/sessions?limit=1`);
+  const sessions = await fetchJson(`${baseUrl}api/captures/gui-smoke-har/sessions?limit=1`, apiToken);
   assertEqual(sessions.sessions.length, 1, "session list count");
   const sessionId = sessions.sessions[0].id;
 
-  const exchange = await fetchJson(`${baseUrl}api/captures/gui-smoke-har/sessions/${sessionId}/exchange?includeBodies=true&includeRawText=true&bodyLimit=64`);
+  const exchange = await fetchJson(`${baseUrl}api/captures/gui-smoke-har/sessions/${sessionId}/exchange?includeBodies=true&includeRawText=true&bodyLimit=64`, apiToken);
   assert(exchange.exchange.request.rawText.includes("POST"), "request raw text missing method");
   assert(exchange.exchange.response.rawText.includes("200"), "response raw text missing status");
 
-  const analysis = await fetchJson(`${baseUrl}api/captures/gui-smoke-har/analysis?maxFindings=20`);
+  const analysis = await fetchJson(`${baseUrl}api/captures/gui-smoke-har/analysis?maxFindings=20`, apiToken);
   assertEqual(analysis.analysis.summary.totalSessions, 1, "analysis session count");
 
   const reportStatus = await postJson(`${baseUrl}api/reqable/report-server/start`, apiToken, {
@@ -94,8 +96,13 @@ async function fetchText(url) {
   return text;
 }
 
-async function fetchJson(url) {
-  return JSON.parse(await fetchText(url));
+async function fetchJson(url, apiToken) {
+  const response = await fetch(url, {
+    headers: apiToken ? { "x-packetcapture-gui-token": apiToken } : {},
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`GET ${url} failed with ${response.status}: ${text}`);
+  return JSON.parse(text);
 }
 
 async function postJson(url, apiToken, body) {

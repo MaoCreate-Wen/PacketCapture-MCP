@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CaptureDataset, HeaderMap, HttpSession } from "./types.js";
 
-const TEXT_LIMIT = 256_000;
-
 type UnknownRecord = Record<string, unknown>;
 
 export function parseCaptureContent(content: string, options: { source: string; format?: string; datasetId?: string }): CaptureDataset {
@@ -414,9 +412,7 @@ function bodyToString(value: unknown): string | undefined {
 }
 
 function limitText(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  if (value.length <= TEXT_LIMIT) return value;
-  return `${value.slice(0, TEXT_LIMIT)}\n...[truncated ${value.length - TEXT_LIMIT} chars]`;
+  return value;
 }
 
 function byteLength(value?: string): number | undefined {

@@ -24,6 +24,7 @@
     "acceptance:mcp": "npm run validate:mcp",
     "smoke:mcp": "node examples/smoke-test.mjs",
     "smoke:replay": "node examples/replay-loopback-smoke-test.mjs",
+    "smoke:full-body": "node examples/full-body-smoke-test.mjs",
     "smoke:gui": "node examples/gui-smoke-test.mjs",
     "smoke:gui:mcp": "node examples/gui-mcp-shared-state-smoke-test.mjs"
   },

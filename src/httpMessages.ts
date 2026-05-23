@@ -19,6 +19,7 @@ const SENSITIVE_BODY_KEY_SOURCE = String.raw`(?:authorization|proxy-authorizatio
 export interface HttpMessageFormatOptions {
   includeBodies?: boolean;
   bodyLimit?: number;
+  fullBodies?: boolean;
   redactSensitive?: boolean;
   includeRawText?: boolean;
 }
@@ -41,6 +42,7 @@ export interface FormattedHttpExchange {
 interface NormalizedOptions {
   includeBodies: boolean;
   bodyLimit: number;
+  fullBodies: boolean;
   redactSensitive: boolean;
   includeRawText: boolean;
 }
@@ -73,6 +75,7 @@ function normalizeOptions(options: HttpMessageFormatOptions): NormalizedOptions 
   return {
     includeBodies: options.includeBodies ?? false,
     bodyLimit: normalizeBodyLimit(options.bodyLimit),
+    fullBodies: options.fullBodies ?? false,
     redactSensitive: options.redactSensitive ?? true,
     includeRawText: options.includeRawText ?? false,
   };
@@ -125,7 +128,7 @@ function formatBody(body: string | undefined, options: NormalizedOptions): { bod
   }
 
   const redactedBody = options.redactSensitive ? redactSensitiveBody(body) : body;
-  const truncatedBody = truncateUtf8(redactedBody, options.bodyLimit);
+  const truncatedBody = options.fullBodies ? { text: redactedBody, truncated: false } : truncateUtf8(redactedBody, options.bodyLimit);
 
   return {
     body: truncatedBody.text,
