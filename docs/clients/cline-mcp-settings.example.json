@@ -3,9 +3,11 @@
     "packetcapture": {
       "command": "node",
       "args": [
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
+        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\stdioProxy.js"
       ],
-      "env": {},
+      "env": {
+        "PACKETCAPTURE_DAEMON_URL": "http://127.0.0.1:9430/mcp"
+      },
       "disabled": false,
       "alwaysAllow": []
     }

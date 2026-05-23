@@ -25,7 +25,7 @@ try {
 
   const tools = await client.listTools();
   const toolNames = new Set(tools.tools.map((tool) => tool.name));
-  for (const name of ["import_capture_file", "import_curl", "analyze_reqable_inbox", "start_reqable_report_server", "wait_for_reqable_traffic", "generate_report", "get_http_exchange", "build_replay_request", "replay_http_request"]) {
+  for (const name of ["import_capture_file", "import_curl", "start_reqable_bridge", "validate_reqable_bridge", "analyze_reqable_inbox", "get_reqable_bridge_http_exchange", "start_reqable_report_server", "wait_for_reqable_traffic", "generate_report", "get_http_exchange", "build_replay_request", "replay_http_request", "clear_packet_cache"]) {
     assert(toolNames.has(name), `missing MCP tool: ${name}`);
   }
 
@@ -97,6 +97,33 @@ try {
   assertEqual(reqableInbox.analysis.summary.statusClasses["5xx"], 1, "Reqable bridge 5xx count");
   assertHasCategories(reqableInbox.analysis, ["availability", "performance", "secret", "cookie", "privacy"]);
 
+  const bridgeValidation = await callJson("validate_reqable_bridge", {
+    inboxDir: "examples",
+    eventsFile: "reqable-bridge-sample.ndjson",
+  });
+  assertEqual(bridgeValidation.eventFile.validSessions, 2, "Reqable bridge validation session count");
+  assertEqual(bridgeValidation.eventFile.hasRequestBody, true, "Reqable bridge validation request body");
+  assertEqual(bridgeValidation.eventFile.hasResponseBody, true, "Reqable bridge validation response body");
+
+  const directBridgeExchange = await callJson("get_reqable_bridge_http_exchange", {
+    inboxDir: "examples",
+    eventsFile: "reqable-bridge-sample.ndjson",
+    captureId: "smoke-reqable-direct",
+    sessionId: "reqable-smoke-2",
+    redactSensitive: false,
+  });
+  assertHttpExchange(directBridgeExchange, {
+    label: "direct bridge exchange",
+    method: "POST",
+    urlFragment: "/upload",
+    status: 503,
+    requestHeaders: ["content-type", "authorization"],
+    responseHeaders: ["content-type"],
+    requestBodySnippet: "api_key",
+    responseBodySnippet: "upstream unavailable",
+    expectTruncation: false,
+  });
+
   const report = await callText("generate_report", { captureId: "smoke-reqable", format: "markdown" });
   for (const heading of REQUIRED_REPORT_HEADINGS) {
     assert(report.includes(heading), `report missing heading: ${heading}`);
@@ -104,7 +131,7 @@ try {
   assert(report.includes("- Sessions: 2"), "report missing Reqable session count");
 
   const listed = await callJson("list_captures", {});
-  assertEqual(listed.captures.length, 3, "stored capture count");
+  assertEqual(listed.captures.length, 4, "stored capture count");
 
   const live = await callJson("start_reqable_report_server", {
     port: 0,

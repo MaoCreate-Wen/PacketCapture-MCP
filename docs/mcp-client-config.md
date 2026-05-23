@@ -1,356 +1,119 @@
-# MCP Client Startup Configuration
+﻿# MCP 客户端接入说明
 
-PacketCapture-MCP is a stdio MCP server. For IDEs and MCP clients that can read npm scripts, prefer the named scripts below because they keep the startup command stable even if the implementation path changes later.
+PacketCapture-MCP 现在支持多 CLI 共用同一套系统：
 
-Ready-to-copy JSON files are available under `docs/clients/`:
+1. `daemon` 常驻 MCP 服务，统一持有 Report Server、GUI、capture 状态。
+2. `stdio proxy` 兼容只支持 stdio 的 CLI，把请求转发到 daemon。
+3. capture 和 Report Server 状态会写入本地共享存储，避免多个进程各看各的内存。
 
-- `vscode-mcp.example.json`: VS Code workspace MCP schema using `servers`.
-- `cursor-mcp.example.json`: Cursor project or user MCP schema using `mcpServers`.
-- `claude-desktop-config.example.json`: Claude Desktop `claude_desktop_config.json` shape.
-- `claude-code-project-mcp.example.json`: Claude Code project-scoped `.mcp.json` shape.
-- `codex-config.example.toml`: Codex CLI `~/.codex/config.toml` shape.
-- `cline-mcp-settings.example.json`: Cline MCP settings shape.
-- `roo-mcp.example.json`: Roo Code MCP settings shape.
-- `windsurf-mcp_config.example.json`: Windsurf/Cascade MCP settings shape.
+## 推荐架构
 
-## Recommended Local Configuration
+```text
+Reqable
+  -> http://127.0.0.1:9419/reqable/report/packetcapture
+  -> PacketCapture daemon
+       MCP: http://127.0.0.1:9430/mcp
+       GUI: http://127.0.0.1:9420/
+       shared captures: %LOCALAPPDATA%\PacketCapture-MCP\captures
+  -> Codex / Claude / Cursor / VS Code / Cline / Roo / Windsurf
+```
 
-Build once before using the production startup command:
+## 启动 daemon
 
 ```powershell
-npm install
 npm run build
+npm run daemon
 ```
 
-Use this MCP server entry from clients that support a `command` plus `args` shape:
+默认端点：
 
-```json
-{
-  "command": "npm",
-  "args": [
-    "--prefix",
-    "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-    "run",
-    "mcp:start"
-  ]
-}
+```text
+http://127.0.0.1:9430/mcp
 ```
 
-This runs `node dist/index.js` through the package script and is the best default for IDE startup.
+daemon 默认会同时启动 Reqable Report Server 接收器：
 
-If a client should use the standard package lifecycle command exactly, use `npm start` through `--prefix`:
-
-```json
-{
-  "command": "npm",
-  "args": [
-    "--prefix",
-    "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-    "start"
-  ]
-}
+```text
+http://127.0.0.1:9419/reqable/report/packetcapture
 ```
 
-## Direct Node Configuration
+## stdio 客户端配置
 
-Clients that do not run npm scripts can call the built entry directly:
+如果客户端只支持 stdio，不要再指向 `dist/index.js`，改为指向 proxy：
 
 ```json
 {
   "command": "node",
   "args": [
-    "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
-  ]
-}
-```
-
-## Claude Desktop
-
-Add this under `mcpServers` in `claude_desktop_config.json`, then fully restart Claude Desktop.
-
-Common config paths:
-
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-
-Direct `dist/index.js` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
-      ],
-      "env": {}
-    }
+    "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\stdioProxy.js"
+  ],
+  "env": {
+    "PACKETCAPTURE_DAEMON_URL": "http://127.0.0.1:9430/mcp"
   }
 }
 ```
 
-`npm start` startup:
+这样每个 CLI 虽然还会启动一个轻量 proxy 进程，但真正的 MCP 逻辑、抓包数据、Report Server 都在 daemon 中。
+
+## HTTP MCP 客户端配置
+
+如果客户端支持 Streamable HTTP MCP，直接连接：
 
 ```json
 {
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "npm",
-      "args": [
-        "--prefix",
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-        "start"
-      ],
-      "env": {}
-    }
-  }
+  "url": "http://127.0.0.1:9430/mcp"
 }
 ```
 
-## Claude Code CLI
+## Reqable 接入
 
-Claude Code can read the project-scoped `.mcp.json` committed at the repository root. When Claude Code first sees a project-scoped MCP server, approve the server in the CLI prompt.
+启动 daemon 后，在任意 MCP 客户端中调用：
 
-The project config in this repository is:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "dist/index.js"
-      ],
-      "env": {}
-    }
-  }
-}
+```text
+start_reqable_bridge({
+  "installPath": "C:\\Program Files\\Reqable"
+})
 ```
 
-Equivalent CLI registration command:
+或者在 Reqable 中手动确认 Report Server URL：
 
-```powershell
-claude mcp add --scope project packetcapture -- node dist/index.js
+```text
+http://127.0.0.1:9419/reqable/report/packetcapture
 ```
 
-Verify Claude Code can see and connect to the server:
+验证收包：
 
-```powershell
-claude mcp get packetcapture
-claude mcp list
+```text
+get_reqable_report_server_status({})
+wait_for_reqable_traffic({ "afterSequence": 0, "timeoutMs": 30000 })
+get_reqable_realtime_events({ "afterSequence": 0 })
+list_captures({})
 ```
 
-If Claude Code has cached a rejected project server choice, reset project choices and approve it again:
+## 兼容直连模式
 
-```powershell
-claude mcp reset-project-choices
+`dist/index.js` 仍然保留 stdio MCP server 能力，用于测试或不想启动 daemon 的单客户端场景。它也会使用共享 capture 存储，所以不同进程可以读取到已保存的 capture，但实时长轮询和 Report Server owner 仍然推荐交给 daemon。
+
+## 关键环境变量
+
+```text
+PACKETCAPTURE_DAEMON_HOST=127.0.0.1
+PACKETCAPTURE_DAEMON_PORT=9430
+PACKETCAPTURE_DAEMON_MCP_PATH=/mcp
+PACKETCAPTURE_DAEMON_URL=http://127.0.0.1:9430/mcp
+PACKETCAPTURE_STORE_DIR=<自定义共享 capture 目录>
+PACKETCAPTURE_REPORT_STATE_PATH=<自定义 report server 状态文件>
+REQABLE_MCP_REPORT_PORT=9419
+REQABLE_MCP_REPORT_PATH=/reqable/report/packetcapture
 ```
 
-## Codex CLI
+## 旧的 bridge 模式
 
-Codex CLI reads MCP servers from `C:\Users\Fhw20\.codex\config.toml` on this machine. Add this server with the CLI:
+以下工具仍可用，但只建议历史兼容场景使用：
 
-```powershell
-codex mcp add packetcapture -- node C:\Users\Fhw20\Desktop\Code\PacketCapture-MCP\dist\index.js
-```
-
-Or add the same entry manually:
-
-```toml
-[mcp_servers.packetcapture]
-command = "node"
-args = ['C:\Users\Fhw20\Desktop\Code\PacketCapture-MCP\dist\index.js']
-```
-
-Verify Codex can see the server:
-
-```powershell
-codex mcp get packetcapture
-codex mcp list
-```
-
-This repository also includes `docs/clients/codex-config.example.toml`.
-
-## Cursor
-
-Use either a project-level `.cursor/mcp.json` or a user-level Cursor MCP configuration. Project-level files are useful for local development, but avoid committing personal absolute paths.
-
-Direct `dist/index.js` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
-      ],
-      "env": {}
-    }
-  }
-}
-```
-
-`npm start` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "npm",
-      "args": [
-        "--prefix",
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-        "start"
-      ],
-      "env": {}
-    }
-  }
-}
-```
-
-## VS Code / Cline
-
-Open Cline's MCP settings from the extension UI and add a server entry. The settings file commonly uses the same `mcpServers` shape plus Cline-specific control fields.
-
-Direct `dist/index.js` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "command": "node",
-      "args": [
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
-      ],
-      "env": {},
-      "disabled": false,
-      "alwaysAllow": []
-    }
-  }
-}
-```
-
-`npm start` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "command": "npm",
-      "args": [
-        "--prefix",
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-        "start"
-      ],
-      "env": {},
-      "disabled": false,
-      "alwaysAllow": []
-    }
-  }
-}
-```
-
-## VS Code / Roo Code
-
-Roo Code supports global MCP configuration and project-level `.roo/mcp.json`. Use project-level configuration only as a template unless every user shares the same absolute path.
-
-Direct `dist/index.js` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
-      ],
-      "env": {},
-      "disabled": false,
-      "alwaysAllow": []
-    }
-  }
-}
-```
-
-`npm start` startup:
-
-```json
-{
-  "mcpServers": {
-    "packetcapture": {
-      "type": "stdio",
-      "command": "npm",
-      "args": [
-        "--prefix",
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-        "start"
-      ],
-      "env": {},
-      "disabled": false,
-      "alwaysAllow": []
-    }
-  }
-}
-```
-
-## Optional Reqable Environment
-
-Add these variables to the server entry's `env` object only when you need to override the default Reqable bridge inbox or receiver URL:
-
-```json
-{
-  "REQABLE_MCP_INBOX": "C:\\path\\to\\reqable-inbox",
-  "REQABLE_MCP_EVENTS_FILE": "events.ndjson",
-  "REQABLE_MCP_RECEIVER_URL": "http://127.0.0.1:9419/reqable/report/<token>/bridge"
-}
-```
-
-## Optional GUI Environment
-
-Add these variables to a Codex, Claude Code, Cursor, VS Code, or other MCP stdio server entry when you want the Web GUI to start in the same Node process as the MCP server:
-
-```json
-{
-  "PACKETCAPTURE_GUI": "1",
-  "PACKETCAPTURE_GUI_HOST": "127.0.0.1",
-  "PACKETCAPTURE_GUI_PORT": "9420"
-}
-```
-
-When this mode is enabled, captures imported through MCP tools and traffic received through Reqable Report Server are visible in the browser at `http://127.0.0.1:9420/`.
-
-On Windows, if the client reports `spawn npm ENOENT`, change `"command": "npm"` to `"command": "npm.cmd"` or use the direct `node dist/index.js` template.
-
-## Development Configuration
-
-Use this only while editing the TypeScript sources:
-
-```json
-{
-  "command": "npm",
-  "args": [
-    "--prefix",
-    "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-    "run",
-    "mcp:dev"
-  ]
-}
-```
-
-`mcp:dev` runs `tsx src/index.ts`, so it has a higher startup cost than the built server.
-
-## Package Metadata
-
-The package exposes:
-
-- `bin.packetcapture-mcp`: package executable path for npm-aware launchers.
-- `main` and `exports["."]`: built JavaScript entry point.
-- `files`: publish allowlist including `dist`, `docs`, `examples`, and `README.md`.
-- `keywords`: MCP-specific terms to improve search and registry discovery.
+- `prepare_reqable_automation`
+- `write_reqable_bridge_script`
+- `import_reqable_inbox`
+- `analyze_reqable_inbox`
+- `get_reqable_bridge_config`
+- `get_reqable_inbox_status`

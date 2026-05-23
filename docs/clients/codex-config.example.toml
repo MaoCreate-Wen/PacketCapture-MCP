@@ -1,3 +1,4 @@
 [mcp_servers.packetcapture]
 command = "node"
-args = ['C:\Users\Fhw20\Desktop\Code\PacketCapture-MCP\dist\index.js']
+args = ['C:\Users\Fhw20\Desktop\Code\PacketCapture-MCP\dist\stdioProxy.js']
+env = { PACKETCAPTURE_DAEMON_URL = "http://127.0.0.1:9430/mcp" }

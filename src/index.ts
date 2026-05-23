@@ -1,25 +1,28 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { analyzeCapture } from "./analyzer.js";
+import { getPacketCaptureDaemonStatus, isPacketCaptureDaemonStarted, startPacketCaptureDaemon } from "./daemonControl.js";
 import { startGuiServer } from "./guiServer.js";
 import { buildHttpExchange } from "./httpMessages.js";
 import { parseCaptureContent, parseCurlCapture } from "./parsers.js";
 import { buildReplayRequest, replayHttpRequest, type ReplayRequestOptions, type ReplayRequestPlan, type ReplayResult } from "./replay.js";
-import { ensureBridgeInbox, getBridgeConfig, getInboxStatus, importReqableInbox, writeReqableBridgeScript } from "./reqableBridge.js";
+import { ensureBridgeInbox, getBridgeConfig, getInboxStatus, getReqableBridgeHttpExchange, importReqableInbox, installReqableReportServerConfig, validateReqableBridge, writeReqableBridgeConfig, writeReqableBridgeScript } from "./reqableBridge.js";
 import { inspectReqableInstall } from "./reqable.js";
-import { getRealtimeTrafficEvents, getReportServerStatus, startReportServer, stopReportServer, waitForRealtimeTraffic } from "./reportServer.js";
+import { clearReportServerCache, getRealtimeTrafficEvents, getReportServerStatus, startReportServer, stopReportServer, waitForRealtimeTraffic } from "./reportServer.js";
 import { renderMarkdownReport } from "./report.js";
 import { isTruthy, readUtf8FileLimited } from "./safety.js";
 import { findSession, filterSessions, listSessionSummaries } from "./sessions.js";
 import { clearCapture, getCapture, listCaptures, saveCapture } from "./store.js";
 import type { HeaderMap, HttpSession } from "./types.js";
 
-const server = new McpServer({
-  name: "packetcapture-mcp",
-  version: "0.1.0",
-});
+export function createPacketCaptureMcpServer(): McpServer {
+  const server = new McpServer({
+    name: "packetcapture-mcp",
+    version: "0.1.0",
+  });
 
 const MAX_REPLAY_TIMEOUT_MS = 120_000;
 const MAX_REPLAY_RESPONSE_BYTES = 10 * 1024 * 1024;
@@ -59,6 +62,77 @@ const replayRequestInputSchema = {
   allowOriginalUrl: z.boolean().default(false).describe("Allow execution against the captured original URL when urlOverride is not provided. Defaults to false."),
   allowPrivateNetwork: z.boolean().default(false).describe("Allow replay targets that are localhost, private, link-local, or otherwise non-public network addresses. Required for local test services."),
 };
+
+server.registerTool(
+  "is_daemon_started",
+  {
+    title: "Is Daemon Started",
+    description: "Quickly check whether the shared PacketCapture daemon is already reachable.",
+    inputSchema: {
+      host: z.string().optional().describe("Optional daemon host override. Defaults to the configured daemon host."),
+      port: z.number().int().min(0).max(65535).optional().describe("Optional daemon port override. Defaults to 9430."),
+      mcpPath: z.string().optional().describe("Optional daemon MCP path override. Defaults to /mcp."),
+      timeoutMs: z.number().int().min(50).max(10000).default(1000).describe("Health check timeout in milliseconds."),
+    },
+  },
+  async ({ host, port, mcpPath, timeoutMs }) => jsonResult(await isPacketCaptureDaemonStarted({ host, port, mcpPath, timeoutMs })),
+);
+
+server.registerTool(
+  "get_daemon_status",
+  {
+    title: "Get Daemon Status",
+    description: "Return the current health of the shared PacketCapture daemon and its MCP endpoint URL.",
+    inputSchema: {
+      host: z.string().optional().describe("Optional daemon host override. Defaults to the configured daemon host."),
+      port: z.number().int().min(0).max(65535).optional().describe("Optional daemon port override. Defaults to 9430."),
+      mcpPath: z.string().optional().describe("Optional daemon MCP path override. Defaults to /mcp."),
+      timeoutMs: z.number().int().min(50).max(10000).default(1500).describe("Health check timeout in milliseconds."),
+    },
+  },
+  async ({ host, port, mcpPath, timeoutMs }) => jsonResult(await getPacketCaptureDaemonStatus({ host, port, mcpPath, timeoutMs })),
+);
+
+server.registerTool(
+  "start_daemon",
+  {
+    title: "Start Daemon",
+    description: "Start or verify the shared PacketCapture daemon so multiple CLI clients can connect to one MCP backend.",
+    inputSchema: {
+      host: z.string().optional().describe("Optional daemon host override. Defaults to 127.0.0.1."),
+      port: z.number().int().min(0).max(65535).optional().describe("Optional daemon port override. Defaults to 9430."),
+      mcpPath: z.string().optional().describe("Optional daemon MCP path override. Defaults to /mcp."),
+      timeoutMs: z.number().int().min(50).max(10000).default(1500).describe("Health check timeout in milliseconds."),
+      waitMs: z.number().int().min(0).max(30000).default(8000).describe("How long to wait for the daemon to pass health check after launch."),
+      startReportServer: z.boolean().default(true).describe("Start the shared Reqable report listener alongside the daemon."),
+      reportHost: z.string().optional().describe("Optional Reqable report host override."),
+      reportPort: z.number().int().min(0).max(65535).optional().describe("Optional Reqable report port override."),
+      reportPath: z.string().optional().describe("Optional Reqable report receiver path override."),
+      reportCaptureId: z.string().optional().describe("Optional capture ID for live report traffic."),
+      reportRecentLimit: z.number().int().min(10).max(5000).optional().describe("Optional realtime event buffer size."),
+      startGui: z.boolean().default(false).describe("Also start the local GUI server in the daemon process."),
+      guiHost: z.string().optional().describe("Optional GUI host override."),
+      guiPort: z.number().int().min(0).max(65535).optional().describe("Optional GUI port override."),
+    },
+  },
+  async ({ host, port, mcpPath, timeoutMs, waitMs, startReportServer, reportHost, reportPort, reportPath, reportCaptureId, reportRecentLimit, startGui, guiHost, guiPort }) =>
+    jsonResult(await startPacketCaptureDaemon({
+      host,
+      port,
+      mcpPath,
+      timeoutMs,
+      waitMs,
+      startReportServer,
+      reportHost,
+      reportPort,
+      reportPath,
+      reportCaptureId,
+      reportRecentLimit,
+      startGui,
+      guiHost,
+      guiPort,
+    })),
+);
 
 server.registerTool(
   "inspect_reqable_install",
@@ -111,10 +185,85 @@ server.registerTool(
 );
 
 server.registerTool(
+  "start_reqable_bridge",
+  {
+    title: "Start Reqable Bridge",
+    description: "Start the fixed local Reqable Report Server bridge and write Reqable's capture_report_server config so traffic can flow without a Python script.",
+    inputSchema: {
+      installPath: z.string().optional().describe("Reqable install path. Defaults to C:\\Program Files\\Reqable on Windows."),
+      inboxDir: z.string().optional().describe("Optional shared inbox directory for bridge NDJSON events."),
+      eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
+      host: z.string().default("127.0.0.1").describe("Local Report Server bind host."),
+      port: z.number().int().min(0).max(65535).default(9419).describe("Local Report Server port. Defaults to fixed 9419."),
+      path: z.string().default("/reqable/report/packetcapture").describe("Local Report Server receiver path."),
+      captureId: z.string().default("reqable-report-live").describe("Capture ID used for Report Server sessions."),
+      installReqableConfig: z.boolean().default(true).describe("Write Reqable's local capture_report_server config automatically."),
+      reqableConfigDir: z.string().optional().describe("Optional Reqable config directory. Defaults to %APPDATA%\\Reqable\\config."),
+      configPath: z.string().optional().describe("Optional script config output path for legacy script mode."),
+      scriptPath: z.string().optional().describe("Optional bridge script output path for legacy script mode."),
+      receiverUrl: z.string().optional().describe("Optional Report Server receiver URL override."),
+      overwriteScript: z.boolean().default(false).describe("Also replace the legacy bridge Python script."),
+      overwriteConfig: z.boolean().default(false).describe("Also replace the legacy bridge script config."),
+    },
+  },
+  async ({ installPath, inboxDir, eventsFile, host, port, path, captureId, installReqableConfig: shouldInstallReqableConfig, reqableConfigDir, configPath, scriptPath, receiverUrl, overwriteScript, overwriteConfig }) => {
+    const [install, inbox, reportServer] = await Promise.all([
+      inspectReqableInstall(installPath),
+      ensureBridgeInbox({ inboxDir, eventsFile, receiverUrl }),
+      startReportServer({ host, port, path, captureId }),
+    ]);
+    const activeReceiverUrl = receiverUrl ?? reportServer.receiverUrl ?? reportServer.ingestUrls?.har;
+    const shouldWriteLegacyConfig = overwriteConfig || Boolean(configPath);
+    const [legacyConfig, legacyScript, installedReqableConfig] = await Promise.all([
+      shouldWriteLegacyConfig ? writeReqableBridgeConfig({ inboxDir, eventsFile, scriptPath, configPath, receiverUrl: activeReceiverUrl, overwrite: overwriteConfig }) : Promise.resolve(undefined),
+      overwriteScript ? writeReqableBridgeScript({ inboxDir, eventsFile, scriptPath, receiverUrl: reportServer.ingestUrls?.bridge, overwrite: true }) : Promise.resolve(undefined),
+      shouldInstallReqableConfig ? installReqableReportServerConfig({ receiverUrl: activeReceiverUrl, reqableConfigDir }) : Promise.resolve(undefined),
+    ]);
+    return jsonResult({
+      install: {
+        installPath: install.installPath,
+        exists: install.exists,
+        executable: install.executable,
+        executableExists: install.executableExists,
+        capabilityClues: install.capabilityClues,
+      },
+      inbox,
+      reportServer,
+      reqableConfig: installedReqableConfig,
+      legacyScript,
+      legacyConfig,
+      stableSource: reportServer.receiverUrl,
+      nextSteps: [
+        "Restart Reqable or reopen Tools > Report Server if the config page was already open.",
+        `Ensure Reqable Report Server is enabled and points to ${activeReceiverUrl}.`,
+        "Keep Reqable capture/proxy running and generate target traffic.",
+        "Call wait_for_reqable_traffic or get_reqable_realtime_events to confirm packets are arriving.",
+      ],
+    });
+  },
+);
+
+server.registerTool(
+  "validate_reqable_bridge",
+  {
+    title: "Validate Reqable Bridge",
+    description: "Verify that Reqable's Report Server bridge points at the MCP receiver. Legacy script and inbox checks are returned as optional diagnostics.",
+    inputSchema: {
+      inboxDir: z.string().optional().describe("Optional shared inbox directory for bridge NDJSON events."),
+      eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
+      configPath: z.string().optional().describe("Optional bridge script config path. Defaults to scripts/reqable-scripts.config."),
+      scriptPath: z.string().optional().describe("Optional bridge script path. Defaults to scripts/reqable-mcp-bridge.py."),
+      receiverUrl: z.string().optional().describe("Optional receiver URL expected in the generated bridge script."),
+    },
+  },
+  async ({ inboxDir, eventsFile, configPath, scriptPath, receiverUrl }) => jsonResult(await validateReqableBridge({ inboxDir, eventsFile, configPath, scriptPath, receiverUrl })),
+);
+
+server.registerTool(
   "prepare_reqable_automation",
   {
     title: "Prepare Reqable Automation",
-    description: "Inspect Reqable, create the MCP inbox, write the Python bridge script, and return the workflow for automated Reqable capture analysis.",
+    description: "Prepare the legacy Reqable Python script and NDJSON inbox bridge for setups that still need script-based capture export.",
     inputSchema: {
       installPath: z.string().optional().describe("Reqable install path. Defaults to C:\\Program Files\\Reqable on Windows."),
       inboxDir: z.string().optional().describe("Optional inbox directory for bridge NDJSON events."),
@@ -147,7 +296,7 @@ server.registerTool(
   "run_reqable_automation_check",
   {
     title: "Run Reqable Automation Check",
-    description: "Run a read-only orchestration check for automated Reqable capture analysis by combining install inspection, bridge configuration, inbox status, readiness, and next steps.",
+    description: "Run a read-only orchestration check for live Report Server and legacy inbox automation, including readiness and next steps.",
     inputSchema: {
       installPath: z.string().optional().describe("Reqable install path. Defaults to C:\\Program Files\\Reqable on Windows."),
       inboxDir: z.string().optional().describe("Optional inbox directory for bridge NDJSON events."),
@@ -173,13 +322,11 @@ server.registerTool(
         readyToAnalyze: activeBytes > 0,
       },
       recommendedWorkflow: [
-        "Preferred live path: call start_reqable_report_server and configure Reqable Tools > Report Server to POST HAR JSON to receiverUrl.",
+        "Preferred live path: call start_reqable_bridge to start the fixed Report Server receiver and install Reqable's capture_report_server config.",
         "After reports arrive, call analyze_reqable_report_capture or analyze_capture with the returned captureId.",
-        "If setup is incomplete, call prepare_reqable_automation to create the inbox and bridge script.",
-        "Load the bridge script in Reqable and keep Reqable capture or proxy mode running.",
+        "Use prepare_reqable_automation only for legacy Python script and NDJSON inbox mode.",
         "Generate target app or browser traffic.",
-        "Call get_reqable_inbox_status until the active NDJSON file has data.",
-        "Call analyze_reqable_inbox to import and analyze the captured traffic.",
+        "Call wait_for_reqable_traffic or get_reqable_realtime_events until traffic arrives.",
         "Call generate_report for Markdown or JSON output when evidence needs to be shared.",
       ],
       nextSteps: buildReqableAutomationNextSteps(install.exists, inboxStatus.exists, inboxStatus.activeFile !== undefined, activeBytes),
@@ -191,11 +338,11 @@ server.registerTool(
   "start_reqable_report_server",
   {
     title: "Start Reqable Report Server",
-    description: "Start a localhost HTTP receiver for Reqable Tools > Report Server. Reqable can POST completed HTTP sessions as HAR JSON, which are merged into an in-memory capture dataset.",
+    description: "Start a localhost HTTP receiver for Reqable Tools > Report Server. Reqable can POST HAR JSON or bridge payloads, and the server normalizes them into in-memory capture data.",
     inputSchema: {
       host: z.string().default("127.0.0.1").describe("Bind host for the receiver. Use 127.0.0.1 by default."),
       port: z.number().int().min(0).max(65535).default(9419).describe("Bind port. Use 0 to choose an available port automatically."),
-      path: z.string().optional().describe("Receiver path. Defaults to /reqable/report/<token>."),
+      path: z.string().optional().describe("Receiver path. Defaults to /reqable/report/packetcapture."),
       token: z.string().optional().describe("Optional token used in the default receiver path."),
       captureId: z.string().default("reqable-report-live").describe("Capture ID used for imported Report Server sessions."),
       maxBytes: z.number().int().min(1024).max(200 * 1024 * 1024).default(25 * 1024 * 1024).describe("Maximum compressed request body size accepted per report."),
@@ -274,7 +421,7 @@ server.registerTool(
   "get_reqable_bridge_config",
   {
     title: "Get Reqable Bridge Config",
-    description: "Return the inbox path, event file name, and script template path needed for Reqable Python bridge integration.",
+    description: "Return the legacy inbox path, event file name, and script template path used for script-based Reqable bridge integration.",
     inputSchema: {
       inboxDir: z.string().optional().describe("Optional inbox directory. Defaults to the project reqable-inbox directory or REQABLE_MCP_INBOX."),
       eventsFile: z.string().optional().describe("Optional NDJSON event file name. Defaults to events.ndjson or REQABLE_MCP_EVENTS_FILE."),
@@ -289,7 +436,7 @@ server.registerTool(
   "get_reqable_inbox_status",
   {
     title: "Get Reqable Inbox Status",
-    description: "Return NDJSON file status for the Reqable script bridge inbox.",
+    description: "Return NDJSON file status for the legacy Reqable script bridge inbox.",
     inputSchema: {
       inboxDir: z.string().optional().describe("Optional inbox directory for bridge NDJSON events."),
       eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
@@ -302,7 +449,7 @@ server.registerTool(
   "write_reqable_bridge_script",
   {
     title: "Write Reqable Bridge Script",
-    description: "Write the Reqable Python bridge script template and create the inbox used to store HTTP transactions as MCP-importable NDJSON.",
+    description: "Write the legacy Reqable Python bridge script template and create the inbox used to store HTTP transactions as MCP-importable NDJSON.",
     inputSchema: {
       inboxDir: z.string().optional().describe("Optional inbox directory for bridge NDJSON events."),
       eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
@@ -318,7 +465,7 @@ server.registerTool(
   "import_reqable_inbox",
   {
     title: "Import Reqable Inbox",
-    description: "Import HTTP sessions from the NDJSON inbox written by the Reqable Python bridge script. Optionally archive and clear the active file after import.",
+    description: "Import HTTP sessions from the NDJSON inbox written by the legacy Reqable Python bridge script. Optionally archive and clear the active file after import.",
     inputSchema: {
       inboxDir: z.string().optional().describe("Optional inbox directory for bridge NDJSON events."),
       eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
@@ -589,10 +736,40 @@ server.registerTool(
 );
 
 server.registerTool(
+  "get_reqable_bridge_http_exchange",
+  {
+    title: "Get Reqable Bridge HTTP Exchange",
+    description: "Import the Reqable bridge inbox when needed and return one complete request and response exchange.",
+    inputSchema: {
+      sessionId: z.string().describe("Session ID, or the source-file index, from the Reqable bridge capture."),
+      captureId: z.string().default("reqable-inbox-live").describe("Bridge capture ID to reuse or create from the shared inbox."),
+      inboxDir: z.string().optional().describe("Optional shared inbox directory for bridge NDJSON events."),
+      eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
+      includeBodies: z.boolean().default(true).describe("Include request and response bodies. Defaults to true for bridge packet inspection."),
+      bodyLimit: z.number().int().min(0).max(200000).default(8000).describe("Maximum body characters when fullBodies is false."),
+      fullBodies: z.boolean().default(true).describe("Return complete request and response bodies without bodyLimit truncation."),
+      redactSensitive: z.boolean().default(true).describe("Redact sensitive headers, cookies, tokens, and secret-like values."),
+      includeRawText: z.boolean().default(true).describe("Include raw HTTP request and response message text."),
+    },
+  },
+  async ({ sessionId, captureId, inboxDir, eventsFile, includeBodies, bodyLimit, fullBodies, redactSensitive, includeRawText }) => jsonResult(await getReqableBridgeHttpExchange({
+    sessionId,
+    captureId,
+    inboxDir,
+    eventsFile,
+    includeBodies,
+    bodyLimit,
+    fullBodies,
+    redactSensitive,
+    includeRawText,
+  })),
+);
+
+server.registerTool(
   "analyze_reqable_inbox",
   {
     title: "Analyze Reqable Inbox",
-    description: "Import Reqable bridge NDJSON, save it in memory, and return automated analysis results. Optionally archive the active event file.",
+    description: "Import Reqable bridge NDJSON, save it in memory, and return automated analysis results for the legacy inbox mode. Optionally archive the active event file.",
     inputSchema: {
       inboxDir: z.string().optional().describe("Optional inbox directory for bridge NDJSON events."),
       eventsFile: z.string().optional().describe("Optional NDJSON events file name. Defaults to events.ndjson."),
@@ -654,19 +831,58 @@ server.registerTool(
   async ({ captureId }) => jsonResult(clearCapture(captureId)),
 );
 
+server.registerTool(
+  "clear_packet_cache",
+  {
+    title: "Clear Packet Cache",
+    description: "Clear useless in-memory packet data. By default this clears the live Reqable Report Server capture, recent realtime event cache, and counters while keeping the listener running.",
+    inputSchema: {
+      captureId: z.string().optional().describe("Capture dataset ID to remove from MCP memory. Defaults to the active Reqable Report Server capture ID when available."),
+      clearStoredCapture: z.boolean().default(true).describe("Remove the stored capture dataset from MCP memory."),
+      clearRecentEvents: z.boolean().default(true).describe("Clear recent realtime packet events kept for polling."),
+      resetCounters: z.boolean().default(true).describe("Reset Report Server counters such as receivedReports and sequence. The listener keeps running."),
+      clearAllCaptures: z.boolean().default(false).describe("Also clear every stored capture dataset. Use carefully; this does not delete Reqable files on disk."),
+    },
+  },
+  async ({ captureId, clearStoredCapture, clearRecentEvents, resetCounters, clearAllCaptures }) => {
+    const reportServer = clearReportServerCache({
+      captureId,
+      clearStoredCapture: clearAllCaptures ? false : clearStoredCapture,
+      clearRecentEvents,
+      resetCounters,
+    });
+    const allCaptures = clearAllCaptures ? clearCapture() : { cleared: 0 };
+    return jsonResult({
+      reportServer,
+      allCaptures,
+      notes: [
+        "Only MCP process memory was cleared.",
+        "Reqable capture files and exported HAR/JSON files on disk were not deleted.",
+        "The Report Server listener remains running when it was running before cleanup.",
+      ],
+    });
+  },
+);
+
+  return server;
+}
+
 async function main(): Promise<void> {
   if (isGuiEnabled()) {
     const gui = await startGuiServer();
     console.error(`PacketCapture-MCP GUI listening at ${gui.url}`);
   }
+  const server = createPacketCaptureMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    process.exit(1);
+  });
+}
 
 function jsonResult(value: unknown) {
   return {
@@ -718,15 +934,15 @@ function buildReqableAutomationNextSteps(reqableInstallFound: boolean, inboxExis
 
   if (!inboxExists || !activeEventsFileFound) {
     return [
-      "Call prepare_reqable_automation to create the inbox and write the bridge script.",
-      "Load the generated bridge script in Reqable, then generate traffic from the target app or browser.",
+      "Call start_reqable_bridge for the default no-script Report Server bridge.",
+      "Use prepare_reqable_automation only if you intentionally need legacy NDJSON script mode.",
     ];
   }
 
   if (activeBytes <= 0) {
     return [
       "The inbox is ready, but no captured events are present yet.",
-      "Keep Reqable capture or proxy mode running, load the bridge script, and generate target traffic.",
+      "For default live capture, call start_reqable_bridge and generate target traffic through Reqable.",
       "Call get_reqable_inbox_status again to confirm that the active NDJSON file is growing.",
     ];
   }

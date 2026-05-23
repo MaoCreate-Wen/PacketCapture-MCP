@@ -4,9 +4,11 @@
       "type": "stdio",
       "command": "node",
       "args": [
-        "dist/index.js"
+        "dist/stdioProxy.js"
       ],
-      "env": {}
+      "env": {
+        "PACKETCAPTURE_DAEMON_URL": "http://127.0.0.1:9430/mcp"
+      }
     }
   }
 }

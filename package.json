@@ -8,13 +8,20 @@
     ".": "./dist/index.js"
   },
   "bin": {
-    "packetcapture-mcp": "./dist/index.js"
+    "packetcapture-mcp": "./dist/stdioProxy.js",
+    "packetcapture-mcp-daemon": "./dist/daemon.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js",
-    "mcp:start": "node dist/index.js",
+    "start": "node dist/stdioProxy.js",
+    "mcp:start": "node dist/stdioProxy.js",
+    "daemon": "node dist/daemon.js",
+    "daemon:dev": "tsx src/daemon.ts",
+    "proxy": "node dist/stdioProxy.js",
+    "proxy:dev": "tsx src/stdioProxy.ts",
     "mcp:dev": "tsx src/index.ts",
+    "report:dev": "tsx src/reportDaemon.ts",
+    "report:start": "node dist/reportDaemon.js",
     "gui": "node dist/gui.js",
     "gui:dev": "tsx src/gui.ts",
     "dev": "tsx src/index.ts",

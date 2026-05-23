@@ -11,6 +11,7 @@ import {
   stopReportServer,
   type StartReportServerOptions,
 } from "./reportServer.js";
+import { getInboxStatus, importReqableInbox } from "./reqableBridge.js";
 import { assertLocalBindHost, readUtf8FileLimited } from "./safety.js";
 import { findSession, filterSessions, listSessionSummaries } from "./sessions.js";
 import { getCapture, listCaptures, saveCapture } from "./store.js";
@@ -152,6 +153,18 @@ async function handleApi(
 
   if (request.method === "GET" && url.pathname === "/api/reqable/report-server/status") {
     return json(response, 200, getReportServerStatus());
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/reqable/inbox/status") {
+    return json(response, 200, await getInboxStatus());
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/reqable/inbox/import") {
+    const body = await readJsonBody(request);
+    const captureId = optionalString(body.captureId);
+    const archive = Boolean(body.archive);
+    const capture = saveCapture(await importReqableInbox({ captureId, archive }));
+    return json(response, 200, { capture: summarizeCapture(capture) });
   }
 
   if (request.method === "POST" && url.pathname === "/api/reqable/report-server/start") {

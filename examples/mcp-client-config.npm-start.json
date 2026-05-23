@@ -6,9 +6,12 @@
       "args": [
         "--prefix",
         "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP",
-        "start"
+        "run",
+        "proxy"
       ],
-      "env": {}
+      "env": {
+        "PACKETCAPTURE_DAEMON_URL": "http://127.0.0.1:9430/mcp"
+      }
     }
   }
 }

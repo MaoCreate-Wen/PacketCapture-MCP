@@ -17,7 +17,7 @@ await assertDistEntryExists();
 
 const transport = new StdioClientTransport({
   command: process.execPath,
-  args: ["dist/index.js"],
+  args: ["dist/stdioProxy.js"],
   cwd: process.cwd(),
   stderr: "pipe",
 });
@@ -73,9 +73,9 @@ try {
 
 async function assertDistEntryExists() {
   try {
-    await access("dist/index.js");
+    await access("dist/stdioProxy.js");
   } catch (error) {
-    throw new Error("dist/index.js is missing. Run `npm run build` before this acceptance script.", {
+    throw new Error("dist/stdioProxy.js is missing. Run `npm run build` before this acceptance script.", {
       cause: error,
     });
   }

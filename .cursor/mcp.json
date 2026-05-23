@@ -4,9 +4,12 @@
       "type": "stdio",
       "command": "node",
       "args": [
-        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\index.js"
+        "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\dist\\stdioProxy.js"
       ],
-      "env": {}
+      "env": {
+        "REQABLE_MCP_INBOX": "C:\\Users\\Fhw20\\Desktop\\Code\\PacketCapture-MCP\\reqable-inbox",
+        "REQABLE_MCP_EVENTS_FILE": "events.ndjson"
+      }
     }
   }
 }

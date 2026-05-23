@@ -4,9 +4,12 @@
       "type": "stdio",
       "command": "node",
       "args": [
-        "${workspaceFolder}/dist/index.js"
+        "${workspaceFolder}/dist/stdioProxy.js"
       ],
-      "env": {}
+      "env": {
+        "REQABLE_MCP_INBOX": "${workspaceFolder}\\reqable-inbox",
+        "REQABLE_MCP_EVENTS_FILE": "events.ndjson"
+      }
     }
   }
 }

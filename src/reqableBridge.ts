@@ -1,16 +1,28 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { copyFile, mkdir, readdir, rename, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { buildHttpExchange } from "./httpMessages.js";
 import { isTruthy, readUtf8FileLimited } from "./safety.js";
+import { getCapture, saveCapture } from "./store.js";
 import type { CaptureDataset, HeaderMap, HttpSession } from "./types.js";
 
 const DEFAULT_INBOX_DIR = resolve(process.cwd(), "reqable-inbox");
 const DEFAULT_EVENTS_FILE = "events.ndjson";
+const DEFAULT_REQABLE_CONFIG_DIR = resolve(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "Reqable", "config");
+const DEFAULT_REQABLE_BRIDGE_URL = "http://127.0.0.1:9419/reqable/report/packetcapture/bridge";
+const DEFAULT_REQABLE_REPORT_URL = "http://127.0.0.1:9419/reqable/report/packetcapture";
+const DEFAULT_REQABLE_SCRIPT_CONFIG_FILE = "reqable-scripts.config";
+const DEFAULT_REQABLE_REPORT_CONFIG_FILE = "reqable-mcp-report-server.config";
+const execFileAsync = promisify(execFile);
 const BRIDGE_NOTES = [
-  "Reqable script writes one completed HTTP session per JSON line.",
-  "MCP reads only the configured local inbox; it does not control Reqable or capture traffic itself.",
-  "The generated script uses official onRequest/onResponse callbacks and context.shared to pair requests with responses.",
-  "Reqable Report Server HAR push payloads can be appended as JSON lines for local ingest.",
+  "Reqable Report Server is the primary live path and does not require a Python script.",
+  "MCP reads only the configured local receiver or inbox; it does not control Reqable or capture traffic itself.",
+  "Legacy script mode remains available for setups that still want NDJSON inbox export.",
+  "Reqable Report Server HAR push payloads are normalized into HTTP sessions for local ingest.",
 ];
 
 type UnknownRecord = Record<string, unknown>;
@@ -29,6 +41,10 @@ export interface ReqableBridgeConfig {
   inboxDir: string;
   eventsFile: string;
   absoluteEventsPath: string;
+  reqableConfigDir: string;
+  captureReportServerPath: string;
+  configPath: string;
+  reportConfigPath: string;
   scriptPath: string;
   receiverUrl?: string;
   schema: string;
@@ -42,15 +58,74 @@ export interface ReqableInboxStatus {
   activeFile?: { path: string; sizeBytes: number; modifiedAt: string };
 }
 
+export interface ReqableBridgeValidation {
+  ok: boolean;
+  checkedAt: string;
+  config: ReqableBridgeConfig;
+  bridgeConfig?: {
+    exists: boolean;
+    path: string;
+    sizeBytes?: number;
+    modifiedAt?: string;
+    isArchive?: boolean;
+    entryNames?: string[];
+    captureScriptMatches?: boolean;
+    scriptPathMatches?: boolean;
+    captureConfigMatches?: boolean;
+    captureReportServerMatches?: boolean;
+    receiverUrlMatches?: boolean;
+  };
+  reportServerConfig?: {
+    exists: boolean;
+    path: string;
+    sizeBytes?: number;
+    modifiedAt?: string;
+    isEnabled?: boolean;
+    serverCount?: number;
+    receiverUrlMatches?: boolean;
+  };
+  inboxStatus: ReqableInboxStatus;
+  script: {
+    exists: boolean;
+    path: string;
+    sizeBytes?: number;
+    modifiedAt?: string;
+    schemaMatches?: boolean;
+    eventsPathMatches?: boolean;
+    receiverUrlMatches?: boolean;
+  };
+  eventFile: {
+    exists: boolean;
+    sizeBytes: number;
+    records: number;
+    validSessions: number;
+    parseErrors: unknown[];
+    newestStartedAt?: string;
+    newestUrl?: string;
+    hasRequestBody: boolean;
+    hasResponseBody: boolean;
+    truncatedBodies: number;
+  };
+  findings: string[];
+  legacyFindings?: string[];
+  nextSteps: string[];
+}
+
 export async function getBridgeConfig(options: { inboxDir?: string; eventsFile?: string; receiverUrl?: string } = {}): Promise<ReqableBridgeConfig> {
   const inboxDir = resolve(options.inboxDir ?? process.env.REQABLE_MCP_INBOX ?? DEFAULT_INBOX_DIR);
   const eventsFile = validateEventsFileName(options.eventsFile ?? process.env.REQABLE_MCP_EVENTS_FILE ?? DEFAULT_EVENTS_FILE);
   const absoluteEventsPath = join(inboxDir, eventsFile);
   const receiverUrl = options.receiverUrl ?? process.env.REQABLE_MCP_RECEIVER_URL;
+  const reqableConfigDir = resolve(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "Reqable", "config");
+  const captureReportServerPath = join(reqableConfigDir, "capture_report_server");
   return {
     inboxDir,
     eventsFile,
     absoluteEventsPath,
+    reqableConfigDir,
+    captureReportServerPath,
+    configPath: resolve(process.cwd(), "scripts", DEFAULT_REQABLE_SCRIPT_CONFIG_FILE),
+    reportConfigPath: resolve(process.cwd(), "scripts", DEFAULT_REQABLE_REPORT_CONFIG_FILE),
     scriptPath: resolve(process.cwd(), "scripts", "reqable-mcp-bridge.py"),
     receiverUrl,
     schema: "reqable-mcp-bridge.v2.ndjson",
@@ -121,8 +196,241 @@ export async function writeReqableBridgeScript(options: { inboxDir?: string; eve
   };
 }
 
+export async function writeReqableBridgeConfig(options: { inboxDir?: string; eventsFile?: string; scriptPath?: string; configPath?: string; overwrite?: boolean; receiverUrl?: string } = {}): Promise<Record<string, unknown>> {
+  const config = await ensureBridgeInbox(options);
+  const configPath = resolve(options.configPath ?? config.configPath);
+  validateBridgeConfigPath(configPath, Boolean(options.configPath));
+  const reportConfigPath = resolve(dirname(configPath), DEFAULT_REQABLE_REPORT_CONFIG_FILE);
+  let exists = false;
+  try {
+    await stat(configPath);
+    exists = true;
+  } catch {
+    exists = false;
+  }
+
+  if (exists && !options.overwrite) {
+    return {
+      config: { ...config, configPath, reportConfigPath },
+      written: false,
+      overwritten: false,
+      notes: ["Bridge config already exists. Pass overwrite=true to replace it.", ...config.notes],
+      nextSteps: reqableBridgeConfigNextSteps(configPath, config.scriptPath, config.absoluteEventsPath),
+    };
+  }
+
+  await mkdir(dirname(configPath), { recursive: true });
+  await writeFile(configPath, renderReqableScriptImportConfig(config), "utf8");
+  await writeReqableConfigArchive(reportConfigPath, renderReqableReportServerImportConfig(config, options.receiverUrl));
+  return {
+    config: { ...config, configPath, reportConfigPath },
+    written: true,
+    overwritten: exists,
+    notes: config.notes,
+    nextSteps: reqableBridgeConfigNextSteps(configPath, config.scriptPath, config.absoluteEventsPath),
+  };
+}
+
+export async function installReqableReportServerConfig(options: { receiverUrl?: string; reqableConfigDir?: string } = {}): Promise<Record<string, unknown>> {
+  const config = await getBridgeConfig({ receiverUrl: options.receiverUrl });
+  const receiverUrl = options.receiverUrl ?? config.receiverUrl ?? DEFAULT_REQABLE_REPORT_URL;
+  const reqableConfigDir = resolve(options.reqableConfigDir ?? config.reqableConfigDir ?? DEFAULT_REQABLE_CONFIG_DIR);
+  const captureReportServerPath = options.reqableConfigDir ? join(reqableConfigDir, "capture_report_server") : config.captureReportServerPath;
+  const backupPath = `${captureReportServerPath}.mcp-backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  let backedUp = false;
+  try {
+    await stat(captureReportServerPath);
+    await copyFile(captureReportServerPath, backupPath);
+    backedUp = true;
+  } catch {
+    backedUp = false;
+  }
+  await mkdir(reqableConfigDir, { recursive: true });
+  await writeFile(captureReportServerPath, JSON.stringify(renderReqableReportServerConfig(receiverUrl)), "utf8");
+  return {
+    reqableConfigDir,
+    captureReportServerPath,
+    receiverUrl,
+    written: true,
+    backupPath: backedUp ? backupPath : undefined,
+    notes: [
+      "Reqable Report Server config was written directly; restart Reqable or reopen the Report Server page if it does not refresh immediately.",
+      "This mode does not require a Reqable Python script.",
+    ],
+  };
+}
+
 export function renderReqableBridgeScript(eventsPath: string, receiverUrl?: string): string {
   return renderReqableBridgeScriptV2(eventsPath, receiverUrl);
+}
+
+export function renderReqableBridgeConfig(config: ReqableBridgeConfig, receiverUrl?: string): string {
+  return renderReqableScriptImportConfig(config, receiverUrl);
+}
+
+export function renderReqableScriptImportConfig(config: ReqableBridgeConfig, receiverUrl?: string): string {
+  return JSON.stringify({
+    scripts: [
+      {
+        id: "5c0ba7cd-6a3e-4f58-b69a-c175051b86fc",
+        name: "PacketCapture MCP Bridge",
+        items: [],
+        collapsed: false,
+      },
+    ],
+    isEnabled: true,
+  });
+}
+
+export function renderReqableReportServerImportConfig(config: ReqableBridgeConfig, receiverUrl?: string): Record<string, string> {
+  const url = receiverUrl ?? config.receiverUrl ?? DEFAULT_REQABLE_REPORT_URL;
+  const captureConfig = readReqableJsonTemplate("capture_config", {
+    proxyPort: 9000,
+    autoCapture: true,
+    remoteControl: true,
+    turboMode: false,
+    markRead: true,
+    incognitoMode: false,
+    cacheDuration: 1,
+    preferredIp: "127.0.0.1",
+    requestTabs: ["summary", "raw", "query", "header", "trailer", "body", "cookie", "console", "interceptor"],
+    responseTabs: ["raw", "earlyHint", "header", "body", "trailer", "websocket", "sse", "console", "interceptor"],
+    proxyPattern: "ip:port",
+    proxyTypes: [0],
+    proxyLoopback: true,
+    proxySystem: true,
+    terminal: {},
+  });
+  const captureReportServer = readReqableJsonTemplate("capture_report_server", renderReqableReportServerConfig(url));
+  if (isRecord(captureReportServer) && Array.isArray(captureReportServer.servers)) {
+    captureReportServer.servers = captureReportServer.servers.map((server) => {
+      if (!isRecord(server)) return server;
+      return { ...server, url, isEnabled: true };
+    });
+    captureReportServer.isEnabled = true;
+  }
+  const environments = readReqableJsonTemplate("environments", {
+    environments: [{ id: "environment-global", name: "", variables: [], tag: "unset" }],
+    activatedId: "",
+  });
+  const scriptEnvironment = readReqableJsonTemplate("script_environment", {
+    home: "",
+    version: "3.8.6",
+    executor: "python.exe",
+  });
+  const sp = readReqableJsonTemplate("sp", {
+    device_id: "packetcapture-mcp",
+    mac_migrate_done_cache_dir: true,
+    migrate_done_rest_item: true,
+    capture_cache_duration_applyed: true,
+    local_store: JSON.stringify({
+      recentFiles: [],
+      recentUrls: [],
+      turboModeTips: false,
+      vpnTips: false,
+      backgroundModeTips: true,
+      workModeConfiged: true,
+      codeSnippetName: "pythonRequests",
+      charlesAppHome: "",
+      recentUseCollectionPathIds: [],
+      eulaRevision: "",
+      recentAndroidApps: [],
+      drawerNaviToolsCollapsed: false,
+      drawerNaviOthersCollapsed: false,
+      proxyTerminalTips: false,
+      historyIndex: 0,
+      adbHome: "",
+      javaHome: "",
+      collapsedNotifications: [],
+      deletedNotifications: [],
+      captureSearchOptions: {},
+      desktopUIConfig: {
+        windowFrame: [0, 0, 0, 0],
+        sidebarTab: { tab: "explorer", collapsed: false, fraction: 0.25 },
+      },
+    }),
+    app_versions: ["3.0.30"],
+    window_frame: ["0.0", "0.0", "0.0", "0.0"],
+    window_screen: ["0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0"],
+  });
+  const workshop = readReqableJsonTemplate("workshop_config.json", readReqableJsonTemplate("workshop", {
+    works: [],
+    selectedId: "live",
+  }));
+  return {
+    capture_config: JSON.stringify(captureConfig),
+    capture_report_server: JSON.stringify(captureReportServer),
+    environments: JSON.stringify(environments),
+    script_environment: JSON.stringify(scriptEnvironment),
+    sp: JSON.stringify(sp),
+    workshop: JSON.stringify(workshop),
+  };
+}
+
+function renderReqableReportServerConfig(url: string): UnknownRecord {
+  return {
+    servers: [
+      {
+        id: "aad49e9d-1a01-4dc0-8db8-e62d3edfcdb4",
+        name: "Name: PacketCapture MCP",
+        pattern: "*",
+        wildcard: true,
+        url,
+        tag: "",
+        encoding: 4,
+        isEnabled: true,
+      },
+    ],
+    isEnabled: true,
+  };
+}
+
+async function writeReqableConfigArchive(configPath: string, files: Record<string, string>): Promise<void> {
+  const tempDir = join(dirname(configPath), `.reqable-config-${process.pid}-${Date.now()}`);
+  await mkdir(tempDir, { recursive: true });
+  try {
+    for (const [name, value] of Object.entries(files)) {
+      await writeFile(join(tempDir, name), value, "utf8");
+    }
+    await writeZipFromDirectory(tempDir, configPath);
+  } finally {
+    await rmDirectoryBestEffort(tempDir);
+  }
+}
+
+function readReqableJsonTemplate(name: string, fallback: unknown): unknown {
+  try {
+    return JSON.parse(readFileSync(join(DEFAULT_REQABLE_CONFIG_DIR, name), "utf8"));
+  } catch {
+    // Fall through to the bundled fallback.
+  }
+  return fallback;
+}
+
+async function writeZipFromDirectory(sourceDir: string, outputPath: string): Promise<void> {
+  const script = [
+    "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+    `$source=${JSON.stringify(sourceDir)}`,
+    `$target=${JSON.stringify(outputPath)}`,
+    "if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }",
+    "[System.IO.Compression.ZipFile]::CreateFromDirectory($source, $target)",
+  ].join("; ");
+  await execFileAsync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], {
+    windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
+}
+
+async function rmDirectoryBestEffort(path: string): Promise<void> {
+  const script = `$path=${JSON.stringify(path)}; if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }`;
+  try {
+    await execFileAsync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], {
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+    });
+  } catch {
+    // Best effort cleanup only.
+  }
 }
 
 function renderReqableBridgeScriptV1(eventsPath: string): string {
@@ -859,10 +1167,19 @@ if __name__ == "__main__":
 
 function reqableBridgeNextSteps(scriptPath: string, eventsPath: string): string[] {
   return [
-    `Open Reqable scripting and add/load ${scriptPath}.`,
+    `Open Reqable scripting only if you intentionally want legacy NDJSON export with ${scriptPath}.`,
     "Keep Reqable capture/proxy running for the target app or browser.",
-    `The script appends one JSON transaction per line to ${eventsPath}.`,
+    `The legacy script appends one JSON transaction per line to ${eventsPath}.`,
     "Call get_reqable_inbox_status to verify data, then analyze_reqable_inbox to import and analyze it.",
+  ];
+}
+
+function reqableBridgeConfigNextSteps(configPath: string, scriptPath: string, eventsPath: string): string[] {
+  return [
+    `Import ${configPath} only for legacy script grouping.`,
+    `Load or paste ${scriptPath} in Reqable scripting only when you want the NDJSON inbox bridge.`,
+    `Keep Reqable capture/proxy running so the script can append to ${eventsPath}.`,
+    "Call validate_reqable_bridge to confirm the legacy bridge and shared inbox are aligned.",
   ];
 }
 
@@ -882,6 +1199,67 @@ export async function importReqableInbox(options: { inboxDir?: string; eventsFil
   }
 
   return capture;
+}
+
+async function validateBridgeEventFile(path: string): Promise<ReqableBridgeValidation["eventFile"]> {
+  try {
+    const fileStat = await stat(path);
+    if (!fileStat.isFile()) {
+      return { exists: false, sizeBytes: 0, records: 0, validSessions: 0, parseErrors: [], hasRequestBody: false, hasResponseBody: false, truncatedBodies: 0 };
+    }
+    const content = await readUtf8FileLimited(path, { label: "Reqable bridge event file" });
+    const records: UnknownRecord[] = [];
+    const parseErrors: unknown[] = [];
+    for (const [index, line] of content.split(/\r?\n/).entries()) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (isRecord(parsed)) records.push(parsed);
+      } catch (error) {
+        parseErrors.push({ line: index + 1, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const sessions = records.flatMap((record, index) => recordToSession(record, index));
+    const hasRequestBody = sessions.some((session) => session.requestBody !== undefined && session.requestBody.length > 0);
+    const hasResponseBody = sessions.some((session) => session.responseBody !== undefined && session.responseBody.length > 0);
+    const truncatedBodies = sessions.reduce((count, session) => count + Number(Boolean(session.notes.find((note) => /truncated/.test(note)))), 0);
+    return {
+      exists: true,
+      sizeBytes: fileStat.size,
+      records: records.length,
+      validSessions: sessions.length,
+      parseErrors,
+      newestStartedAt: sessions.at(-1)?.startedAt,
+      newestUrl: sessions.at(-1)?.url,
+      hasRequestBody,
+      hasResponseBody,
+      truncatedBodies,
+    };
+  } catch {
+    return { exists: false, sizeBytes: 0, records: 0, validSessions: 0, parseErrors: [], hasRequestBody: false, hasResponseBody: false, truncatedBodies: 0 };
+  }
+}
+
+function summarizeCaptureForBridge(capture: CaptureDataset): Omit<CaptureDataset, "sessions"> {
+  const { sessions: _sessions, ...summary } = capture;
+  return summary;
+}
+
+function summarizeSessionForBridge(session: HttpSession) {
+  return {
+    id: session.id,
+    sourceIndex: session.sourceIndex,
+    method: session.method,
+    url: session.url,
+    status: session.status,
+    statusText: session.statusText,
+    requestSizeBytes: session.requestSizeBytes,
+    responseSizeBytes: session.responseSizeBytes,
+    requestContentType: session.requestContentType,
+    responseContentType: session.responseContentType,
+    notes: session.notes,
+  };
 }
 
 export function parseReqableBridgeNdjson(content: string, options: { source: string; datasetId?: string }): CaptureDataset {
@@ -928,6 +1306,274 @@ export function parseReqableBridgeNdjson(content: string, options: { source: str
   };
 }
 
+export async function validateReqableBridge(options: { inboxDir?: string; eventsFile?: string; configPath?: string; scriptPath?: string; receiverUrl?: string } = {}): Promise<ReqableBridgeValidation> {
+  const config = await getBridgeConfig(options);
+  const inboxStatus = await getInboxStatus(options);
+
+  const scriptConfig = await validateReqableScriptConfigFile(config);
+  const reportConfig = await validateReqableReportConfigFile(config);
+  const liveReportConfig = await validateReqableCaptureReportServerConfig(config);
+  let scriptExists = false;
+  let scriptStat: { sizeBytes?: number; modifiedAt?: string } = {};
+  let scriptText = "";
+  try {
+    const fileStat = await stat(config.scriptPath);
+    scriptExists = fileStat.isFile();
+    scriptStat = { sizeBytes: fileStat.size, modifiedAt: fileStat.mtime.toISOString() };
+    if (scriptExists) {
+      scriptText = await readFile(config.scriptPath, "utf8");
+    }
+  } catch {
+    scriptExists = false;
+  }
+
+  const script = {
+    exists: scriptExists,
+    path: config.scriptPath,
+    ...scriptStat,
+    schemaMatches: scriptExists ? scriptText.includes(`SCHEMA = ${JSON.stringify(config.schema)}`) : false,
+    eventsPathMatches: scriptExists ? scriptText.includes(JSON.stringify(config.absoluteEventsPath)) : false,
+    receiverUrlMatches: scriptExists ? scriptText.includes(JSON.stringify(config.receiverUrl ?? "")) : false,
+  };
+
+  const eventFile = await validateBridgeEventFile(config.absoluteEventsPath);
+  const findings: string[] = [];
+  if (!liveReportConfig.exists) findings.push("Reqable capture_report_server config missing");
+  if (liveReportConfig.exists && liveReportConfig.isEnabled === false) findings.push("Reqable capture_report_server is disabled");
+  if (liveReportConfig.exists && liveReportConfig.receiverUrlMatches === false) findings.push("Reqable capture_report_server URL does not match the MCP receiver");
+
+  const legacyFindings = [
+    scriptConfig && !scriptConfig.exists ? "script config missing" : undefined,
+    scriptConfig && scriptConfig.exists && !scriptConfig.captureScriptMatches ? "script config is missing capture_script" : undefined,
+    scriptConfig && scriptConfig.exists && scriptConfig.scriptPathMatches === false ? "script config does not point at the generated bridge script" : undefined,
+    reportConfig && !reportConfig.exists ? "legacy report config missing" : undefined,
+    reportConfig && reportConfig.exists && !reportConfig.isArchive ? "legacy report config is not a valid Reqable archive" : undefined,
+    reportConfig && reportConfig.exists && !reportConfig.captureReportServerMatches ? "legacy report config is missing capture_report_server" : undefined,
+    reportConfig && reportConfig.exists && !reportConfig.receiverUrlMatches ? "legacy report config report URL does not match the bridge receiver" : undefined,
+    !script.exists ? "bridge script missing" : undefined,
+    !script.schemaMatches ? "bridge script schema does not match current config" : undefined,
+    !script.eventsPathMatches ? "bridge script does not point at the configured inbox file" : undefined,
+  ].filter((value): value is string => Boolean(value));
+
+  if (eventFile.exists && eventFile.records === 0 && inboxStatus.activeFile) findings.push("event file exists but contains no parseable bridge records");
+  if (eventFile.truncatedBodies > 0) findings.push("some bridge records contain truncated request or response bodies");
+
+  return {
+    ok: findings.length === 0,
+    checkedAt: new Date().toISOString(),
+    config,
+    bridgeConfig: scriptConfig,
+    reportServerConfig: liveReportConfig,
+    inboxStatus,
+    script,
+    eventFile,
+    findings,
+    legacyFindings,
+    nextSteps: findings.length === 0
+      ? [
+          "The Reqable Report Server bridge is consistent.",
+          "Use get_reqable_report_server_status to verify the local receiver, then get_http_exchange or analyze_reqable_report_capture for traffic inspection.",
+        ]
+      : [
+          "Run start_reqable_bridge to rewrite the direct Report Server config.",
+          "Restart Reqable or reopen Tools > Report Server if the page was already open.",
+          "Call wait_for_reqable_traffic or get_reqable_realtime_events after generating traffic.",
+        ],
+  };
+}
+
+async function validateReqableScriptConfigFile(config: ReqableBridgeConfig): Promise<ReqableBridgeValidation["bridgeConfig"]> {
+  try {
+    const fileStat = await stat(config.configPath);
+    if (!fileStat.isFile()) {
+      return { exists: false, path: config.configPath };
+    }
+    const text = await readFile(config.configPath, "utf8");
+    const captureScript = parseJsonEntry(text);
+    if (captureScript) {
+      return {
+        exists: true,
+        path: config.configPath,
+        sizeBytes: fileStat.size,
+        modifiedAt: fileStat.mtime.toISOString(),
+        isArchive: false,
+        entryNames: [],
+        captureScriptMatches: true,
+        scriptPathMatches: checkCaptureScriptPath(captureScript, config.scriptPath),
+      };
+    }
+    const entries = await readZipEntries(config.configPath);
+    if (!entries) {
+      return {
+        exists: true,
+        path: config.configPath,
+        sizeBytes: fileStat.size,
+        modifiedAt: fileStat.mtime.toISOString(),
+        isArchive: false,
+      };
+    }
+    const archivedCaptureScript = parseJsonEntry(entries.capture_script);
+    return {
+      exists: true,
+      path: config.configPath,
+      sizeBytes: fileStat.size,
+      modifiedAt: fileStat.mtime.toISOString(),
+      isArchive: true,
+      entryNames: Object.keys(entries).sort(),
+      captureScriptMatches: Boolean(archivedCaptureScript),
+      scriptPathMatches: checkCaptureScriptPath(archivedCaptureScript, config.scriptPath),
+    };
+  } catch {
+    return { exists: false, path: config.configPath };
+  }
+}
+
+async function validateReqableReportConfigFile(config: ReqableBridgeConfig): Promise<ReqableBridgeValidation["bridgeConfig"]> {
+  try {
+    const fileStat = await stat(config.reportConfigPath);
+    if (!fileStat.isFile()) {
+      return { exists: false, path: config.reportConfigPath };
+    }
+    const entries = await readZipEntries(config.reportConfigPath);
+    if (!entries) {
+      return {
+        exists: true,
+        path: config.reportConfigPath,
+        sizeBytes: fileStat.size,
+        modifiedAt: fileStat.mtime.toISOString(),
+        isArchive: false,
+      };
+    }
+    const captureReportServer = parseJsonEntry(entries.capture_report_server);
+    return {
+      exists: true,
+      path: config.reportConfigPath,
+      sizeBytes: fileStat.size,
+      modifiedAt: fileStat.mtime.toISOString(),
+      isArchive: true,
+      entryNames: Object.keys(entries).sort(),
+      captureReportServerMatches: Boolean(captureReportServer),
+      receiverUrlMatches: checkCaptureReportServerUrl(captureReportServer, config.receiverUrl ?? DEFAULT_REQABLE_REPORT_URL),
+    };
+  } catch {
+    return { exists: false, path: config.reportConfigPath };
+  }
+}
+
+async function validateReqableCaptureReportServerConfig(config: ReqableBridgeConfig): Promise<NonNullable<ReqableBridgeValidation["reportServerConfig"]>> {
+  try {
+    const fileStat = await stat(config.captureReportServerPath);
+    if (!fileStat.isFile()) {
+      return { exists: false, path: config.captureReportServerPath };
+    }
+    const text = await readFile(config.captureReportServerPath, "utf8");
+    const captureReportServer = parseJsonEntry(text);
+    if (!captureReportServer) {
+      return {
+        exists: true,
+        path: config.captureReportServerPath,
+        sizeBytes: fileStat.size,
+        modifiedAt: fileStat.mtime.toISOString(),
+        isEnabled: undefined,
+        serverCount: undefined,
+        receiverUrlMatches: false,
+      };
+    }
+    const servers = Array.isArray(captureReportServer.servers) ? captureReportServer.servers.filter(isRecord) : [];
+    const expectedUrl = config.receiverUrl ?? DEFAULT_REQABLE_REPORT_URL;
+    const receiverUrlMatches = servers.some((server) => server.url === expectedUrl && server.isEnabled === true);
+    return {
+      exists: true,
+      path: config.captureReportServerPath,
+      sizeBytes: fileStat.size,
+      modifiedAt: fileStat.mtime.toISOString(),
+      isEnabled: captureReportServer.isEnabled === true,
+      serverCount: servers.length,
+      receiverUrlMatches,
+    };
+  } catch {
+    return { exists: false, path: config.captureReportServerPath };
+  }
+}
+
+async function readZipEntries(zipPath: string): Promise<Record<string, string> | undefined> {
+  const script = [
+    "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+    `$zip=${JSON.stringify(zipPath)}`,
+    "$archive=[System.IO.Compression.ZipFile]::OpenRead($zip)",
+    "$result=@{}",
+    "try { foreach ($entry in $archive.Entries) { $reader=[System.IO.StreamReader]::new($entry.Open()); try { $result[$entry.FullName]=$reader.ReadToEnd() } finally { $reader.Dispose() } }; $result | ConvertTo-Json -Compress -Depth 20 } finally { $archive.Dispose() }",
+  ].join("; ");
+  try {
+    const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], {
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+    });
+    const parsed = JSON.parse(stdout.trim());
+    if (!isRecord(parsed)) return undefined;
+    return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === "string")) as Record<string, string>;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseJsonEntry(text: string | undefined): UnknownRecord | undefined {
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function checkCaptureReportServerUrl(reportServer: UnknownRecord | undefined, expectedUrl: string): boolean {
+  if (!reportServer || !Array.isArray(reportServer.servers)) return false;
+  return reportServer.servers.some((server) => {
+    if (!isRecord(server)) return false;
+    return server.url === expectedUrl && server.isEnabled === true;
+  });
+}
+
+function checkCaptureScriptPath(captureScript: UnknownRecord | undefined, expectedPath: string): boolean {
+  if (!captureScript || !Array.isArray(captureScript.scripts)) return false;
+  const scripts = captureScript.scripts.filter(isRecord);
+  const hasAnyPath = scripts.some((script) => typeof script.path === "string" || typeof script.filePath === "string" || typeof script.scriptPath === "string");
+  if (!hasAnyPath) return true;
+  return scripts.some((script) => {
+    return script.path === expectedPath || script.filePath === expectedPath || script.scriptPath === expectedPath;
+  });
+}
+
+export async function getReqableBridgeHttpExchange(options: { captureId?: string; sessionId: string; inboxDir?: string; eventsFile?: string; includeBodies?: boolean; includeRawText?: boolean; bodyLimit?: number; fullBodies?: boolean; redactSensitive?: boolean } ): Promise<{ capture: Omit<CaptureDataset, "sessions">; session: ReturnType<typeof summarizeSessionForBridge>; exchange: ReturnType<typeof buildHttpExchange> }> {
+  const capture = await getOrImportBridgeCapture(options);
+  const session = capture.sessions.find((item) => item.id === options.sessionId || String(item.sourceIndex) === options.sessionId);
+  if (!session) {
+    throw new Error(`Session not found in capture ${capture.id}: ${options.sessionId}`);
+  }
+  const exchange = buildHttpExchange(session, {
+    includeBodies: options.includeBodies ?? true,
+    includeRawText: options.includeRawText ?? true,
+    bodyLimit: options.bodyLimit,
+    fullBodies: options.fullBodies ?? true,
+    redactSensitive: options.redactSensitive ?? true,
+  });
+  return {
+    capture: summarizeCaptureForBridge(capture),
+    session: summarizeSessionForBridge(session),
+    exchange,
+  };
+}
+
+async function getOrImportBridgeCapture(options: { captureId?: string; inboxDir?: string; eventsFile?: string }): Promise<CaptureDataset> {
+  const captureId = options.captureId ?? "reqable-inbox-live";
+  try {
+    return getCapture(captureId);
+  } catch {
+    return saveCapture(await importReqableInbox({ inboxDir: options.inboxDir, eventsFile: options.eventsFile, captureId }));
+  }
+}
+
 function validateEventsFileName(eventsFile: string): string {
   const trimmed = eventsFile.trim();
   if (!trimmed) throw new Error("Reqable eventsFile must not be empty.");
@@ -938,6 +1584,18 @@ function validateEventsFileName(eventsFile: string): string {
     throw new Error("Reqable eventsFile must use the .ndjson extension.");
   }
   return trimmed;
+}
+
+function validateBridgeConfigPath(configPath: string, customProvided: boolean): void {
+  const trimmed = configPath.trim();
+  if (!trimmed) throw new Error("Reqable configPath must not be empty.");
+  if (!customProvided) return;
+  if (isAbsolute(trimmed) || trimmed !== basename(trimmed) || /[\\/]/.test(trimmed)) {
+    throw new Error("Reqable configPath must be a file name, not a path.");
+  }
+  if (!/\.config$/i.test(trimmed)) {
+    throw new Error("Reqable configPath must use the .config extension.");
+  }
 }
 
 function validateBridgeScriptPath(scriptPath: string, customProvided: boolean): void {

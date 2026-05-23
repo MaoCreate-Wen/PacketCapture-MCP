@@ -1,16 +1,21 @@
 import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { brotliDecompress, gunzip, inflate } from "node:zlib";
 import { parseCaptureContent } from "./parsers.js";
 import { parseReqableBridgeNdjson } from "./reqableBridge.js";
 import { assertLocalBindHost, normalizePositiveInteger } from "./safety.js";
-import { getCapture, saveCapture } from "./store.js";
+import { clearCapture, getCapture, saveCapture } from "./store.js";
 import type { CaptureDataset, HttpSession } from "./types.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 9419;
+const DEFAULT_TOKEN = "packetcapture";
 const DEFAULT_CAPTURE_ID = "reqable-report-live";
+const DEFAULT_REPORT_PATH = "/reqable/report/packetcapture";
 const DEFAULT_MAX_BYTES = 25 * 1024 * 1024;
 const DEFAULT_RECENT_LIMIT = 200;
 const gzipAsync = promisify(gunzip);
@@ -140,6 +145,26 @@ export interface WaitForTrafficOptions {
   limit?: number;
 }
 
+export interface ClearReportServerCacheOptions {
+  captureId?: string;
+  clearStoredCapture?: boolean;
+  clearRecentEvents?: boolean;
+  resetCounters?: boolean;
+}
+
+export interface ClearReportServerCacheResult {
+  running: boolean;
+  captureId?: string;
+  clearedStoredCaptures: number;
+  clearedRecentEvents: number;
+  previousSequence: number;
+  currentSequence: number;
+  previousReceivedReports?: number;
+  currentReceivedReports?: number;
+  listenerPreserved: boolean;
+  status: ReportServerStatus;
+}
+
 interface RealtimeWaiter {
   afterSequence: number;
   limit: number;
@@ -153,14 +178,17 @@ interface ReportServerMergeResult {
 }
 
 let active: ActiveReportServer | undefined;
+const reportStatePath = process.env.PACKETCAPTURE_REPORT_STATE_PATH
+  ? resolve(process.env.PACKETCAPTURE_REPORT_STATE_PATH)
+  : resolve(process.env.LOCALAPPDATA ?? join(homedir(), ".packetcapture-mcp"), "PacketCapture-MCP", "report-server-state.json");
 
 export async function startReportServer(options: StartReportServerOptions = {}): Promise<ReportServerStatus> {
   if (active) return getReportServerStatus();
 
   const host = options.host ?? process.env.REQABLE_MCP_REPORT_HOST ?? DEFAULT_HOST;
   const port = Number(options.port ?? process.env.REQABLE_MCP_REPORT_PORT ?? DEFAULT_PORT);
-  const token = options.token ?? process.env.REQABLE_MCP_REPORT_TOKEN ?? randomBytes(12).toString("hex");
-  const path = normalizePath(options.path ?? process.env.REQABLE_MCP_REPORT_PATH ?? `/reqable/report/${token}`);
+  const token = options.token ?? process.env.REQABLE_MCP_REPORT_TOKEN ?? DEFAULT_TOKEN;
+  const path = normalizePath(options.path ?? process.env.REQABLE_MCP_REPORT_PATH ?? DEFAULT_REPORT_PATH);
   const captureId = options.captureId?.trim() || process.env.REQABLE_MCP_REPORT_CAPTURE_ID || DEFAULT_CAPTURE_ID;
   const maxBytes = Number(options.maxBytes ?? process.env.REQABLE_MCP_REPORT_MAX_BYTES ?? DEFAULT_MAX_BYTES);
   const maxDecodedBytes = normalizePositiveInteger(options.maxDecodedBytes ?? process.env.REQABLE_MCP_REPORT_MAX_DECODED_BYTES, maxBytes * 4);
@@ -203,6 +231,16 @@ export async function startReportServer(options: StartReportServerOptions = {}):
     });
   } catch (error) {
     active = undefined;
+    const existing = readSharedReportState();
+    if (isAddressInUse(error) && existing?.running && existing.port === port && existing.host === host) {
+      return {
+        ...existing,
+        notes: [
+          ...existing.notes,
+          "Another PacketCapture-MCP process appears to own this listener; this process will use the shared capture store.",
+        ],
+      };
+    }
     throw error;
   }
 
@@ -210,7 +248,9 @@ export async function startReportServer(options: StartReportServerOptions = {}):
   const actualPort = typeof address === "object" && address ? address.port : port;
   active.port = actualPort;
   active.receiverUrl = `http://${host}:${actualPort}${path}`;
-  return getReportServerStatus();
+  const status = getReportServerStatus();
+  writeSharedReportState(status);
+  return status;
 }
 
 export async function stopReportServer(): Promise<ReportServerStatus> {
@@ -229,30 +269,40 @@ export async function stopReportServer(): Promise<ReportServerStatus> {
     });
   });
 
+  removeSharedReportState();
   return getReportServerStatus();
 }
 
 export function getReportServerStatus(): ReportServerStatus {
+  if (!active) {
+    return readSharedReportState() ?? buildReportServerStatus(undefined);
+  }
+  const status = buildReportServerStatus(active);
+  writeSharedReportState(status);
+  return status;
+}
+
+function buildReportServerStatus(state: ActiveReportServer | undefined): ReportServerStatus {
   return {
-    running: Boolean(active),
-    host: active?.host,
-    port: active?.port,
-    path: active?.path,
-    receiverUrl: active?.receiverUrl,
-    captureId: active?.captureId,
-    maxBytes: active?.maxBytes,
-    maxDecodedBytes: active?.maxDecodedBytes,
-    startedAt: active?.startedAt,
-    receivedReports: active?.receivedReports,
-    acceptedReports: active?.acceptedReports,
-    rejectedReports: active?.rejectedReports,
-    receivedSessions: active?.receivedSessions,
-    sequence: active?.sequence,
-    recentEventCount: active?.recentEvents.length,
-    lastReceivedAt: active?.lastReceivedAt,
-    lastError: active?.lastError,
-    lastImport: active?.lastImport,
-    ingestUrls: active ? buildIngestUrls(active) : undefined,
+    running: Boolean(state),
+    host: state?.host,
+    port: state?.port,
+    path: state?.path,
+    receiverUrl: state?.receiverUrl,
+    captureId: state?.captureId,
+    maxBytes: state?.maxBytes,
+    maxDecodedBytes: state?.maxDecodedBytes,
+    startedAt: state?.startedAt,
+    receivedReports: state?.receivedReports,
+    acceptedReports: state?.acceptedReports,
+    rejectedReports: state?.rejectedReports,
+    receivedSessions: state?.receivedSessions,
+    sequence: state?.sequence,
+    recentEventCount: state?.recentEvents.length,
+    lastReceivedAt: state?.lastReceivedAt,
+    lastError: state?.lastError,
+    lastImport: state?.lastImport,
+    ingestUrls: state ? buildIngestUrls(state) : undefined,
     supportedContentEncodings: supportedContentEncodings(),
     notes: [
       "Configure Reqable Tools > Report Server to POST HAR JSON to ingestUrls.har or receiverUrl.",
@@ -266,6 +316,62 @@ export function getRealtimeTrafficEvents(options: { afterSequence?: number; limi
   const state = active;
   if (!state) return emptyRealtimeResult(undefined, 0, options.afterSequence);
   return realtimeResult(state, options.afterSequence ?? 0, normalizeLimit(options.limit));
+}
+
+export function clearReportServerCache(options: ClearReportServerCacheOptions = {}): ClearReportServerCacheResult {
+  const state = active;
+  const captureId = options.captureId?.trim() || state?.captureId;
+  const clearStoredCapture = options.clearStoredCapture ?? true;
+  const clearRecentEvents = options.clearRecentEvents ?? true;
+  const resetCounters = options.resetCounters ?? true;
+
+  if (!state) {
+    const clearedStoredCaptures = clearStoredCapture && captureId ? clearCapture(captureId).cleared : 0;
+    return {
+      running: false,
+      captureId,
+      clearedStoredCaptures,
+      clearedRecentEvents: 0,
+      previousSequence: 0,
+      currentSequence: 0,
+      listenerPreserved: false,
+      status: getReportServerStatus(),
+    };
+  }
+
+  const previousSequence = state.sequence;
+  const previousReceivedReports = state.receivedReports;
+  const clearedRecentEvents = clearRecentEvents ? state.recentEvents.length : 0;
+  const shouldResetActiveState = !captureId || captureId === state.captureId;
+  const clearedStoredCaptures = clearStoredCapture && captureId ? clearCapture(captureId).cleared : 0;
+
+  if (shouldResetActiveState) {
+    if (clearRecentEvents) state.recentEvents = [];
+    if (resetCounters) {
+      state.receivedReports = 0;
+      state.acceptedReports = 0;
+      state.rejectedReports = 0;
+      state.receivedSessions = 0;
+      state.sequence = 0;
+      state.lastReceivedAt = undefined;
+      state.lastError = undefined;
+      state.lastImport = undefined;
+    }
+    writeSharedReportState(getReportServerStatus());
+  }
+
+  return {
+    running: true,
+    captureId,
+    clearedStoredCaptures,
+    clearedRecentEvents,
+    previousSequence,
+    currentSequence: state.sequence,
+    previousReceivedReports,
+    currentReceivedReports: state.receivedReports,
+    listenerPreserved: true,
+    status: getReportServerStatus(),
+  };
 }
 
 export async function waitForRealtimeTraffic(options: WaitForTrafficOptions = {}): Promise<RealtimeEventsResult> {
@@ -608,6 +714,47 @@ function writeJson(response: ServerResponse, statusCode: number, value: unknown)
     "content-length": Buffer.byteLength(text),
   });
   response.end(text);
+}
+
+function writeSharedReportState(status: ReportServerStatus): void {
+  try {
+    mkdirSync(dirname(reportStatePath), { recursive: true });
+    const tempPath = `${reportStatePath}.${process.pid}.tmp`;
+    writeFileSync(tempPath, JSON.stringify({ ...status, updatedAt: new Date().toISOString() }), "utf8");
+    rmSync(reportStatePath, { force: true });
+    renameSync(tempPath, reportStatePath);
+  } catch {
+    // Best effort cross-process diagnostics only.
+  }
+}
+
+function readSharedReportState(): ReportServerStatus | undefined {
+  try {
+    if (!existsSync(reportStatePath)) return undefined;
+    const parsed = JSON.parse(readFileSync(reportStatePath, "utf8")) as ReportServerStatus & { updatedAt?: string };
+    if (!parsed || parsed.running !== true || !parsed.receiverUrl) return undefined;
+    return {
+      ...parsed,
+      notes: [
+        ...(Array.isArray(parsed.notes) ? parsed.notes : []),
+        "Status was read from the shared daemon state file; this MCP process is not the listener owner.",
+      ],
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function removeSharedReportState(): void {
+  try {
+    rmSync(reportStatePath, { force: true });
+  } catch {
+    // Best effort cleanup only.
+  }
+}
+
+function isAddressInUse(error: unknown): boolean {
+  return error instanceof Error && (error as Error & { code?: string }).code === "EADDRINUSE";
 }
 
 function headerText(value: string | string[] | undefined): string | undefined {

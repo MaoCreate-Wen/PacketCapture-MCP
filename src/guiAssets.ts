@@ -206,10 +206,12 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
         <div class="list" id="captureList"></div>
       </div>
       <div class="panel-head">
-        <h2>Reqable Report Server</h2>
+        <h2>Reqable Data Sources</h2>
       </div>
       <div class="panel-body stack">
         <div id="reportStatus" class="muted">Loading...</div>
+        <div id="inboxStatus" class="muted">Loading inbox status...</div>
+        <div id="realtimeStatus" class="muted">Realtime polling idle.</div>
         <div class="grid2">
           <input id="reportHost" value="127.0.0.1" placeholder="host">
           <input id="reportPort" type="number" value="9419" placeholder="port">
@@ -219,6 +221,8 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
         <div class="row">
           <button id="startReportBtn">Start</button>
           <button id="stopReportBtn" class="danger">Stop</button>
+          <button id="refreshInboxBtn" class="secondary">Refresh Inbox</button>
+          <button id="importInboxBtn" class="secondary">Import Inbox</button>
         </div>
       </div>
     </section>
@@ -270,7 +274,7 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
   </main>
   <script nonce="${nonce}">
     const apiToken = document.querySelector('meta[name="packetcapture-api-token"]').content;
-    const state = { captures: [], captureId: "", sessionId: "", sessions: [], exchange: null, analysis: null, tab: "request" };
+    const state = { captures: [], captureId: "", sessionId: "", sessions: [], exchange: null, analysis: null, tab: "request", realtimeSequence: 0, realtimeCaptureId: "", inbox: null, inboxSignature: "" };
 
     const $ = (id) => document.getElementById(id);
     const esc = (value) => String(value ?? "")
@@ -301,7 +305,8 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
     }
 
     async function refreshAll() {
-      await Promise.all([loadServerInfo(), loadReportStatus(), loadCaptures()]);
+      await Promise.all([loadServerInfo(), loadReportStatus(), loadInboxStatus(), loadCaptures()]);
+      await loadCurrentLiveCapture();
     }
 
     async function loadServerInfo() {
@@ -314,7 +319,22 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
       const status = await api("/api/reqable/report-server/status");
       const running = status.running ? '<span class="status-ok">running</span>' : '<span class="status-off">stopped</span>';
       const url = status.ingestUrls?.har || status.receiverUrl || "";
+      state.realtimeCaptureId = status.captureId || "";
+      state.realtimeSequence = Math.max(state.realtimeSequence, status.sequence || 0);
       $("reportStatus").innerHTML = running + (url ? "<br><span class='muted'>" + esc(url) + "</span>" : "");
+      $("realtimeStatus").textContent = status.running
+        ? "Report server: " + (status.receivedSessions || 0) + " sessions, sequence " + (status.sequence || 0)
+        : "Report server stopped.";
+    }
+
+    async function loadInboxStatus() {
+      const status = await api("/api/reqable/inbox/status");
+      state.inbox = status;
+      const active = status.activeFile ? "active " + status.activeFile.sizeBytes + " bytes" : "no active file";
+      state.inboxSignature = status.activeFile ? status.activeFile.path + ":" + status.activeFile.sizeBytes + ":" + status.activeFile.modifiedAt : "";
+      $("inboxStatus").innerHTML = status.exists
+        ? '<span class="status-ok">inbox ready</span><br><span class="muted">' + esc(status.inboxDir) + '</span><br><span class="muted">' + esc(active) + "</span>"
+        : '<span class="status-off">inbox missing</span><br><span class="muted">' + esc(status.inboxDir) + "</span>";
     }
 
     async function loadCaptures() {
@@ -338,6 +358,13 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
       renderDetail();
       await loadCaptures();
       await Promise.all([loadSessions(), loadAnalysis()]);
+    }
+
+    async function loadCurrentLiveCapture() {
+      if (!state.realtimeCaptureId || state.captureId) return;
+      const liveCapture = state.captures.find((capture) => capture.id === state.realtimeCaptureId);
+      if (!liveCapture) return;
+      await selectCapture(state.realtimeCaptureId);
     }
 
     async function loadSessions() {
@@ -422,7 +449,24 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
         }),
       });
       showMessage("Report Server started: " + (status.ingestUrls?.har || status.receiverUrl));
+      state.realtimeCaptureId = status.captureId || "";
+      state.realtimeSequence = status.sequence || 0;
       await refreshAll();
+    }
+
+    async function importInbox() {
+      const result = await api("/api/reqable/inbox/import", {
+        method: "POST",
+        body: JSON.stringify({
+          captureId: "reqable-inbox-live",
+          archive: false,
+        }),
+      });
+      showMessage("Inbox imported: " + result.capture.id);
+      state.captureId = result.capture.id;
+      await refreshAll();
+      await loadSessions();
+      await loadAnalysis();
     }
 
     async function stopReport() {
@@ -431,12 +475,42 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
       await refreshAll();
     }
 
+    async function pollRealtime() {
+      const result = await api("/api/reqable/realtime-events?afterSequence=" + encodeURIComponent(state.realtimeSequence) + "&limit=100");
+      if (!result.running) {
+        $("realtimeStatus").textContent = "Report server stopped.";
+      } else {
+        state.realtimeCaptureId = result.captureId || state.realtimeCaptureId;
+        $("realtimeStatus").textContent = "Report server: sequence " + result.currentSequence + (result.events.length ? ", +" + result.events.length + " event(s)" : ", waiting");
+        if (result.currentSequence > state.realtimeSequence) {
+          state.realtimeSequence = result.currentSequence;
+        }
+      }
+      const before = state.inboxSignature;
+      await loadInboxStatus();
+      if (state.inboxSignature && state.inboxSignature !== before) {
+        await importInbox();
+        return;
+      }
+      if (!state.captureId && state.inboxSignature) {
+        state.captureId = "reqable-inbox-live";
+      }
+      if (result.events.length > 0 || state.captureId === "reqable-inbox-live") {
+        await loadCaptures();
+        if (state.captureId === "reqable-inbox-live") {
+          await Promise.all([loadSessions(), loadAnalysis()]);
+        }
+      }
+    }
+
     $("refreshBtn").onclick = () => refreshAll().catch((error) => showMessage(error.message, true));
     $("reloadCapturesBtn").onclick = () => loadCaptures().catch((error) => showMessage(error.message, true));
     $("importBtn").onclick = () => importFile().catch((error) => showMessage(error.message, true));
     $("filterBtn").onclick = () => loadSessions().catch((error) => showMessage(error.message, true));
     $("startReportBtn").onclick = () => startReport().catch((error) => showMessage(error.message, true));
     $("stopReportBtn").onclick = () => stopReport().catch((error) => showMessage(error.message, true));
+    $("refreshInboxBtn").onclick = () => loadInboxStatus().catch((error) => showMessage(error.message, true));
+    $("importInboxBtn").onclick = () => importInbox().catch((error) => showMessage(error.message, true));
     $("includeBodies").onchange = () => state.sessionId && loadExchange();
     $("includeRaw").onchange = () => state.sessionId && loadExchange();
     $("redact").onchange = () => state.sessionId && loadExchange();
@@ -448,6 +522,11 @@ export function renderGuiHtml(options: { apiToken: string; cspNonce?: string }):
     });
 
     refreshAll().catch((error) => showMessage(error.message, true));
+    window.setInterval(() => {
+      pollRealtime().catch((error) => {
+        $("realtimeStatus").textContent = "Realtime polling error: " + error.message;
+      });
+    }, 1500);
   </script>
 </body>
 </html>`;
